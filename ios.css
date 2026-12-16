@@ -1,0 +1,52 @@
+/* iPhone / PWA additions. Only layout + safe-area; app logic files are untouched. */
+html{background:#0e1014}
+body{
+  box-sizing:border-box;
+  height:100vh;height:100dvh;
+  padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);
+  overscroll-behavior:none;
+  -webkit-tap-highlight-color:transparent;
+}
+html,body{overflow:hidden}
+/* order-line drag handles (stop loss / take profit) must follow the finger, not scroll */
+#vol .box,#vol .stub,#vol .tag{touch-action:none}
+
+/* first-load offline progress note */
+#pwa-load{position:fixed;z-index:200;left:50%;transform:translateX(-50%);
+  bottom:calc(14px + env(safe-area-inset-bottom,0px));
+  display:flex;flex-direction:column;gap:5px;min-width:220px;max-width:90vw;
+  padding:8px 12px;border-radius:10px;background:rgba(20,17,10,.94);border:1px solid #7a6428;color:#f3d77a;
+  font:12px system-ui,-apple-system,Segoe UI,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.6);pointer-events:none}
+#pwa-load[hidden]{display:none}
+#pwa-load-bar{display:block;height:4px;border-radius:2px;background:#2a2310;overflow:hidden}
+#pwa-load-bar i{display:block;height:100%;width:0;background:#d4af37;transition:width .2s}
+
+/* ---- phone portrait (<= 700px wide): stack chart on top, trade panel below it ---- */
+@media (max-width:700px){
+  #replay{gap:5px 6px;padding:5px 8px;flex-wrap:nowrap!important;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  #replay::-webkit-scrollbar{display:none}
+  #replay > *{flex:none}
+  #replay .hint,#replay .status,#replay .sep,#replay strong{display:none}
+  #replay .brand{font-size:12px}
+  #vtk{scroll-padding-bottom:8px}
+  #vmain{flex-direction:column!important}
+  #vmain #workspace{flex:1 1 0!important;width:100%!important;min-height:220px}
+  #vtk{width:100%!important;height:31%!important;min-height:150px;flex:none!important;border-left:0!important;border-top:1px solid #3a3018}
+  #vbt{height:17%!important;min-height:84px;flex:none!important}
+  #vmodal .box{width:auto;max-width:calc(100vw - 24px);box-sizing:border-box;max-height:calc(100dvh - 40px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));overflow:auto}
+  #vmodal{padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)}
+  /* iOS zooms the page when a focused field is under 16px */
+  input,select,textarea{font-size:16px!important}
+}
+
+/* ---- phone landscape (short screens): keep side-by-side, shrink the chrome ---- */
+@media (max-height:500px) and (min-width:701px){
+  #replay{gap:4px 6px;padding:3px 8px;flex-wrap:nowrap!important;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  #replay::-webkit-scrollbar{display:none}
+  #replay > *{flex:none}
+  #replay .hint,#replay .status{display:none}
+  #replay input,#replay select,#replay button{padding:3px 7px}
+  #vtk{width:270px!important}
+  #vbt{height:96px!important}
+  #vmodal .box{max-height:calc(100dvh - 16px);overflow:auto;box-sizing:border-box}
+}

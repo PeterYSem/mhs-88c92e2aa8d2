@@ -1,0 +1,305 @@
+//@version=6
+// ZHUGE DESK LEVELS  ·  NY session 9:30–16:00 ET  ·  works on 5m and 15m, and in replay
+// Levels come from wicks. A level only appears once it is complete, so replay never shows future data:
+//   15m ORB (9:30–9:45 high / low / mid)  → drawn from 9:45 to 16:00
+//   IB (9:30–10:30 high / low / mid)       → drawn from 10:30 to 16:00
+//   Prior 4 PM close (gap fill)            → drawn from the end of the prior session; gap mid from 9:30
+//   PDH / PDL / PD mid (prior RTH day)     → drawn from the end of the prior session to the next 16:00
+//   PD POC / VAH / VAL                     → MD VP Vwap method: 100 rows, 70% value area, prior 6 PM session
+//                                             (switch to the prior RTH session in the settings)
+//   Day tag: "inside / outside so far" during the session, final "Inside / Outside / Normal day" after 16:00.
+// Prior day = previous trading day (Monday uses Friday; holidays are skipped because they have no RTH candles).
+indicator("Zhuge Desk Levels", overlay = true, max_lines_count = 500, max_labels_count = 500)
+
+grpS = "Show"
+showORB = input.bool(true, "15m ORB (9:30–9:45)", group = grpS)
+showIB  = input.bool(true, "IB (9:30–10:30)", group = grpS)
+showGap = input.bool(true, "Prior 4 PM close + gap mid", group = grpS)
+showPD  = input.bool(true, "PDH / PDL / PD mid", group = grpS)
+showVP  = input.bool(true, "PD POC / VAH / VAL", group = grpS)
+showTag = input.bool(true, "Inside / outside day tag", group = grpS)
+showPx  = input.bool(true, "Price in tags", group = grpS)
+grpP = "Prior-day profile (MD VP Vwap settings)"
+vpSess = input.string("6 PM session (MD VP Vwap)", "Profile session", options = ["6 PM session (MD VP Vwap)", "RTH 9:30-16:00"], group = grpP)
+rows   = input.int(100, "Rows", minval = 10, maxval = 500, group = grpP)
+vaPct  = input.float(70.0, "Value area %", minval = 1, maxval = 100, group = grpP)
+grpC = "Colors"
+cOrb = input.color(#e8c25a, "ORB", group = grpC)
+cIb  = input.color(#4c8dff, "IB", group = grpC)
+cGap = input.color(#c08457, "Gap", group = grpC)
+cPd  = input.color(#9a8f78, "PDH / PDL", group = grpC)
+cVa  = input.color(#5b9cf6, "PD VAH / VAL", group = grpC)
+cPoc = input.color(#f23645, "PD POC", group = grpC)
+cTag = input.color(#eadfbf, "Day tag", group = grpC)
+tSize = input.string(size.small, "Tag size", options = [size.tiny, size.small, size.normal], group = grpC)
+spacing = input.float(0.45, "Tags closer than this (× ATR) move over a column", minval = 0, step = 0.05, group = grpC)
+colBars = input.int(18, "Tag spacing when side by side (18 = normal)", minval = 5, group = grpC)
+
+TZ = "America/New_York"
+inNY   = not na(time(timeframe.period, "0930-1600:23456", TZ))
+inORB  = not na(time(timeframe.period, "0930-0945:23456", TZ))
+inIB   = not na(time(timeframe.period, "0930-1030:23456", TZ))
+newDay = inNY and (not inNY[1] or dayofmonth(time, TZ) != dayofmonth(time[1], TZ))
+rthEnd = nz(inNY[1]) and (not inNY or newDay)
+sDay   = dayofmonth(time - 18 * 3600000, TZ)
+new18  = not na(sDay[1]) and sDay != sDay[1]
+useRthVP = vpSess == "RTH 9:30-16:00"
+
+fmt(float px) => str.tostring(math.round(px / syminfo.mintick) * syminfo.mintick)
+txt(string name, float px) => showPx ? name + "  " + fmt(px) : name
+
+type Lvl
+    line   ln
+    label  lb
+    float  px
+    string base
+    string nm
+
+newLvl(int t0, float px, color c, string st, string name) =>
+    Lvl.new(line.new(t0, px, time, px, xloc.bar_time, extend.none, c, st, 1),
+            label.new(time, px, txt(name, px), xloc.bar_time, yloc.price, color(na), label.style_label_left, c, tSize, text.align_left), px, txt(name, px), name)
+
+method roll(Lvl this) =>
+    if not na(this)
+        this.ln.set_x2(time)
+        this.lb.set_x(time)
+
+profileLevels(array<float> highs, array<float> lows, array<float> vols, int nRows, float pct) =>
+    float poc = na
+    float vah = na
+    float val = na
+    int n = highs.size()
+    if n > 0
+        float top  = highs.max()
+        float bot  = lows.min()
+        float step = (top - bot) / nRows
+        if not na(step) and step > 0
+            array<float> bins = array.new_float(nRows, 0.0)
+            for i = 0 to n - 1
+                int lo = math.min(nRows - 1, math.max(0, int((lows.get(i) - bot) / step)))
+                int hi = math.min(nRows - 1, math.max(lo, int((highs.get(i) - bot) / step)))
+                float share = vols.get(i) / (hi - lo + 1)
+                for j = lo to hi
+                    bins.set(j, bins.get(j) + share)
+            float maxVol = bins.max()
+            int   pocIdx = math.max(0, bins.indexof(maxVol))
+            float target = bins.sum() * pct / 100
+            int   up     = pocIdx
+            int   dn     = pocIdx
+            float acc    = maxVol
+            while acc < target and (up < nRows - 1 or dn > 0)
+                float upVol = up < nRows - 1 ? bins.get(up + 1) : -1.0
+                float dnVol = dn > 0 ? bins.get(dn - 1) : -1.0
+                if upVol >= dnVol
+                    up  += 1
+                    acc += upVol
+                else
+                    dn  -= 1
+                    acc += dnVol
+            poc := bot + step * (pocIdx + 0.5)
+            vah := bot + step * (up + 1)
+            val := bot + step * dn
+    [poc, vah, val]
+
+// ───────── state ─────────
+var float dH = na
+var float dL = na
+var float dC = na
+var float pdH = na
+var float pdL = na
+var float pdC = na
+var float oH = na
+var float oL = na
+var bool  oDrawn = false
+var float iH = na
+var float iL = na
+var bool  iDrawn = false
+var Lvl lOH = na
+var Lvl lOL = na
+var Lvl lOM = na
+var Lvl lIH = na
+var Lvl lIL = na
+var Lvl lIM = na
+var Lvl lGF = na
+var Lvl lGM = na
+var Lvl lPH = na
+var Lvl lPL = na
+var Lvl lPM = na
+var Lvl lPOC = na
+var Lvl lVAH = na
+var Lvl lVAL = na
+var label dayTag = na
+var array<float> hA = array.new_float()
+var array<float> lA = array.new_float()
+var array<float> vA = array.new_float()
+w = nz(volume) > 0 ? volume : 1.0
+
+newVP(float p, float vh, float vl) =>
+    Lvl a = na
+    Lvl b = na
+    Lvl c = na
+    if showVP and not na(p)
+        a := newLvl(time, vh, cVa, line.style_dashed, "PD VAH")
+        b := newLvl(time, vl, cVa, line.style_dashed, "PD VAL")
+        c := newLvl(time, p, cPoc, line.style_solid, "PD POC")
+    [a, b, c]
+
+// ───────── end of a regular session: freeze the day, draw prior-day levels ─────────
+if rthEnd and not na(dH)
+    if showTag and not na(dayTag) and not na(pdH)
+        bool ins = dH <= pdH and dL >= pdL
+        bool outs = dH > pdH and dL < pdL
+        dayTag.set_text(outs ? "Outside day" : ins ? "Inside day" : "Normal day")
+        dayTag.set_textcolor(cTag)
+    pdH := dH
+    pdL := dL
+    pdC := dC
+    if showPD
+        lPH := newLvl(time, pdH, cPd, line.style_solid, "PDH")
+        lPL := newLvl(time, pdL, cPd, line.style_solid, "PDL")
+        lPM := newLvl(time, (pdH + pdL) / 2, cPd, line.style_dotted, "PD mid")
+    if showGap
+        lGF := newLvl(time, pdC, cGap, line.style_solid, "4PM close (gap fill)")
+    lOH := na
+    lOL := na
+    lOM := na
+    lIH := na
+    lIL := na
+    lIM := na
+    lGM := na
+    if useRthVP
+        [p, vh, vl] = profileLevels(hA, lA, vA, rows, vaPct)
+        [a, b, c] = newVP(p, vh, vl)
+        lVAH := a
+        lVAL := b
+        lPOC := c
+
+// ───────── 6 PM session boundary (MD VP Vwap profile) ─────────
+if new18 and not useRthVP
+    [p, vh, vl] = profileLevels(hA, lA, vA, rows, vaPct)
+    [a, b, c] = newVP(p, vh, vl)
+    lVAH := a
+    lVAL := b
+    lPOC := c
+    hA.clear()
+    lA.clear()
+    vA.clear()
+if useRthVP and newDay
+    hA.clear()
+    lA.clear()
+    vA.clear()
+if not useRthVP or inNY
+    hA.push(high)
+    lA.push(low)
+    vA.push(w)
+
+// ───────── new regular session ─────────
+if newDay
+    dH := high
+    dL := low
+    oH := high
+    oL := low
+    iH := high
+    iL := low
+    oDrawn := false
+    iDrawn := false
+    dayTag := na
+    if showGap and not na(pdC) and open != pdC
+        lGM := newLvl(time, (pdC + open) / 2, cGap, line.style_dotted, "Gap mid")
+    if showTag and not na(pdH)
+        dayTag := label.new(time, high, "", xloc.bar_time, yloc.price, color(na), label.style_label_down, color.new(cTag, 35), size.tiny, text.align_center)
+else if inNY
+    dH := math.max(dH, high)
+    dL := math.min(dL, low)
+    if inORB
+        oH := math.max(oH, high)
+        oL := math.min(oL, low)
+    if inIB
+        iH := math.max(iH, high)
+        iL := math.min(iL, low)
+if inNY
+    dC := close
+    // ORB / IB are drawn on the first candle after their window, so they are always complete
+    if not inORB and not oDrawn and not na(oH)
+        oDrawn := true
+        if showORB
+            lOH := newLvl(time, oH, cOrb, line.style_solid, "ORB H")
+            lOL := newLvl(time, oL, cOrb, line.style_solid, "ORB L")
+            lOM := newLvl(time, (oH + oL) / 2, cOrb, line.style_dotted, "ORB mid")
+    if not inIB and not iDrawn and not na(iH)
+        iDrawn := true
+        if showIB
+            lIH := newLvl(time, iH, cIb, line.style_solid, "IB H")
+            lIL := newLvl(time, iL, cIb, line.style_solid, "IB L")
+            lIM := newLvl(time, (iH + iL) / 2, cIb, line.style_dotted, "IB mid")
+    // live day tag
+    if not na(dayTag) and not na(pdH)
+        bool tookH = dH > pdH
+        bool tookL = dL < pdL
+        dayTag.set_y(dH)
+        dayTag.set_text(tookH and tookL ? "outside so far" : tookH ? "took PDH so far" : tookL ? "took PDL so far" : "inside so far")
+    lOH.roll()
+    lOL.roll()
+    lOM.roll()
+    lIH.roll()
+    lIL.roll()
+    lIM.roll()
+    lGM.roll()
+lPH.roll()
+lPL.roll()
+lPM.roll()
+lGF.roll()
+lPOC.roll()
+lVAH.roll()
+lVAL.roll()
+
+// ───────── tag layout (runs last): same-price tags share one tag, close ones move over a column ─────────
+atrGap = ta.atr(14) * spacing
+var array<Lvl> act = array.new<Lvl>()
+act.clear()
+if inNY
+    for l in array.from(lOH, lOL, lOM, lIH, lIL, lIM, lGM)
+        if not na(l)
+            act.push(l)
+for l in array.from(lPH, lPL, lPM, lGF, lPOC, lVAH, lVAL)
+    if not na(l)
+        act.push(l)
+n = act.size()
+if n > 0 and not na(atrGap)
+    pxs = array.new_float()
+    for l in act
+        pxs.push(l.px)
+    idx = pxs.sort_indices(order.ascending)
+    colLast = array.new_float()
+    colLen = array.new_int()
+    barMs = timeframe.in_seconds() * 1000
+    Lvl prev = na
+    string prevNames = ""
+    for k = 0 to n - 1
+        l = act.get(idx.get(k))
+        if not na(prev) and l.px - prev.px <= atrGap * 0.2
+            // practically the same price: one tag carries both names, price shown once
+            if not str.contains(prevNames, l.nm)
+                prevNames := prevNames + " + " + l.nm
+            prev.lb.set_text(txt(prevNames, prev.px))
+            l.lb.set_text("")
+            l.lb.set_x(prev.lb.get_x())
+        else
+            l.lb.set_text(l.base)
+            prevNames := l.nm
+            int col = 0
+            while col < colLast.size() and l.px - colLast.get(col) < atrGap
+                col += 1
+            tl = str.length(l.base)
+            if col == colLast.size()
+                colLast.push(l.px)
+                colLen.push(tl)
+            else
+                colLast.set(col, l.px)
+                colLen.set(col, math.max(colLen.get(col), tl))
+            int off = 0
+            if col > 0
+                for j = 0 to col - 1
+                    off += colLen.get(j) + 3
+            l.lb.set_xy(time + math.round(off * barMs * colBars / 18), l.px)
+            prev := l

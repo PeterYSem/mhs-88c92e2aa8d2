@@ -1,0 +1,363 @@
+// This Pine Script code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//@version=5
+// ZHUGE IB ODDS · Initial Balance 9:30-10:30 ET with bias, extension levels and live odds on the lines
+// Odds come from Databento 1-minute ES and NQ history, Jun 2010 to Dec 1 2026, roll day + day after and half days left out.
+//   Range high / low / mid from wicks. Breaks and level reaches count only on candle CLOSES, by 16:00 ET.
+//   A close exactly on the broken edge counts as back inside. 5m charts (and 1m-10m) use the 5m tables; 15m charts use 15m tables.
+//   Bias = close of the last candle of the range vs the midline (above = closed above mid, below = closed below mid).
+//   Level names are in range widths past the broken edge (1x = one full IB past = "double"). Small fib = same level on a 0-1 fib of the range.
+//   Percent on each line = chance a close reaches that line by 16:00. After a level is reached the rest turn into
+//   "next level, given this one was reached" odds. ✓ = reached on a close.
+indicator("Zhuge IB Odds", "Zhuge IB Odds", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 100)
+
+// ---------- Constants ----------
+string TZ        = "America/New_York"
+string RNG       = "IB"
+int    START_MIN = 570
+int    END_MIN   = 630
+
+// ---------- Inputs ----------
+grpT  = "Odds"
+symIn = input.string("Auto", "Odds Table", options = ["Auto", "ES", "NQ"], group = grpT, tooltip = "Auto picks NQ for NQ / MNQ tickers, otherwise ES (ES / MES).")
+perIn = input.string("2025-26", "Odds Period", options = ["2025-26", "Full 2010-26"], group = grpT)
+
+grpL        = "Lines"
+showRange   = input.bool(true, "Range High / Low", group = grpL)
+showMid     = input.bool(true, "Midline", group = grpL)
+showShade   = input.bool(true, "Bias Shading (mid to high / mid to low)", group = grpL)
+showBias    = input.bool(true, "Bias Label", group = grpL)
+showExt     = input.bool(true, "Extension Lines", group = grpL)
+showQuarter = input.bool(false, "Add 25% Steps (0.25, 0.75, 1.25, 1.75)", group = grpL)
+showNames   = input.bool(true, "Level Names", group = grpL)
+showFib     = input.bool(true, "Small Fib Next To Name", group = grpL)
+showOdds    = input.bool(true, "Odds On Lines", group = grpL)
+otherMode   = input.string("Dim", "Other Side After A Break", options = ["Dim", "Hide"], group = grpL)
+keepDays    = input.int(5, "Days To Keep On Chart", minval = 1, maxval = 10, group = grpL)
+
+grpC      = "Colors"
+colHi     = input.color(#26a69a, "Range High", group = grpC)
+colLo     = input.color(#ef5350, "Range Low", group = grpC)
+colMid    = input.color(#9598a1, "Midline", group = grpC)
+colBull   = input.color(color.new(#26a69a, 85), "Above Mid Shade", group = grpC)
+colBear   = input.color(color.new(#ef5350, 85), "Below Mid Shade", group = grpC)
+colUp     = input.color(#26a69a, "Up Extensions", group = grpC)
+colDn     = input.color(#ef5350, "Down Extensions", group = grpC)
+colTxt    = input.color(#9598a1, "Name Text", group = grpC)
+colHit    = input.color(#ffd600, "Reached ✓", group = grpC)
+lblSizeIn = input.string("Small", "Odds Label Size", options = ["Tiny", "Small", "Normal"], group = grpC)
+
+// ---------- Odds tables (percent) ----------
+// Layout per table (118 values):
+//  0-3     bias: closed above mid -> high first, closed above mid -> low first, closed below mid -> high first, closed below mid -> low first
+//  4-51    before any break, reach odds: [closed above mid, closed below mid, all] x [up side, down side] x 8 levels (0.25 .. 2.0 widths)
+//  52-99   after the first break: [up break, down break] x [with bias, against bias, all] x 8 levels
+//  100-101 after a close back inside: odds the OTHER side breaks (first break up, first break down)
+//  102-117 reach odds for that other-side break: [new up break, new down break] x 8 levels
+var float[] ES_F5 = array.from(71.8, 24.2, 27.2, 67.5, 58.4, 42.4, 28.7, 19.9, 12.4, 7.8, 5.0, 3.4, 28.9, 21.6, 16.2, 12.2, 8.4, 6.2, 4.7, 3.5, 30.0, 20.6, 13.6, 9.5, 6.2, 4.3, 2.9, 2.3, 57.2, 42.3, 31.5, 23.4, 16.4, 12.3, 9.7, 7.7, 45.6, 32.6, 22.0, 15.3, 9.7, 6.3, 4.1, 3.0, 41.8, 31.1, 23.1, 17.3, 12.1, 9.0, 7.0, 5.4, 77.3, 56.2, 38.1, 26.4, 16.4, 10.2, 6.5, 4.4, 71.2, 49.4, 33.6, 22.8, 15.1, 10.2, 6.6, 5.0, 75.8, 54.6, 37.2, 25.7, 16.2, 10.3, 6.7, 4.7, 79.4, 58.8, 43.9, 32.6, 22.7, 16.9, 13.3, 10.8, 76.7, 58.6, 45.6, 35.5, 24.1, 18.4, 14.2, 11.3, 78.6, 58.8, 44.4, 33.5, 23.2, 17.5, 13.5, 10.9, 23.4, 25.1, 69.3, 46.9, 30.2, 21.8, 14.0, 10.2, 7.3, 5.9, 75.2, 54.1, 37.2, 26.4, 19.5, 13.7, 10.6, 6.6)
+var float[] ES_F15 = array.from(68.7, 25.2, 28.2, 63.5, 55.7, 40.3, 26.8, 18.5, 11.4, 7.0, 4.7, 3.2, 26.8, 19.7, 14.7, 10.8, 7.4, 5.8, 4.1, 3.0, 27.6, 18.7, 12.2, 8.6, 5.6, 4.1, 2.7, 2.1, 53.5, 39.5, 29.0, 21.2, 15.1, 11.2, 8.9, 7.0, 43.0, 30.5, 20.2, 14.1, 8.8, 5.7, 3.8, 2.8, 39.0, 28.7, 21.2, 15.5, 10.9, 8.3, 6.3, 4.9, 77.2, 56.1, 37.5, 25.8, 15.9, 9.6, 6.4, 4.4, 69.7, 48.1, 32.7, 23.4, 15.8, 11.0, 7.0, 5.6, 75.3, 54.1, 36.4, 25.3, 15.9, 10.1, 6.7, 4.8, 80.1, 59.0, 43.1, 31.4, 22.1, 16.3, 13.1, 10.5, 77.3, 58.3, 44.5, 34.3, 22.9, 18.2, 12.5, 9.9, 79.2, 58.7, 43.5, 32.4, 22.5, 17.1, 12.9, 10.3, 21.6, 22.7, 70.4, 45.3, 26.5, 18.5, 11.1, 9.1, 6.6, 5.2, 70.5, 49.7, 35.4, 23.6, 18.1, 13.9, 10.8, 6.2)
+var float[] ES_R5 = array.from(74.4, 21.1, 25.4, 68.5, 58.5, 43.5, 28.5, 19.1, 12.2, 7.3, 2.4, 1.6, 23.2, 20.7, 15.0, 11.0, 8.5, 5.3, 4.1, 4.1, 29.6, 18.3, 11.3, 7.0, 4.2, 2.8, 2.3, 1.4, 55.4, 43.2, 31.0, 23.0, 14.1, 11.7, 9.9, 7.0, 45.2, 31.8, 20.6, 13.4, 8.4, 5.2, 2.4, 1.5, 38.1, 31.2, 22.5, 16.7, 11.3, 8.4, 6.7, 5.4, 73.2, 54.1, 33.9, 22.4, 13.7, 8.2, 2.7, 1.6, 83.3, 55.6, 37.0, 20.4, 13.0, 7.4, 7.4, 5.6, 75.6, 54.6, 34.9, 21.8, 13.4, 8.0, 3.8, 2.5, 75.3, 58.2, 41.8, 30.8, 19.2, 15.8, 13.0, 9.6, 67.3, 59.6, 46.2, 34.6, 26.9, 17.3, 11.5, 11.5, 73.0, 58.5, 43.0, 32.0, 21.5, 16.5, 12.5, 10.0, 22.5, 23.5, 72.5, 42.5, 30.0, 25.0, 17.5, 12.5, 5.0, 2.5, 71.4, 64.3, 42.9, 31.0, 21.4, 14.3, 14.3, 11.9)
+var float[] ES_R15 = array.from(72.0, 21.5, 28.2, 62.9, 56.9, 41.9, 26.4, 17.5, 10.6, 6.5, 2.0, 1.6, 22.8, 19.1, 13.0, 9.8, 7.7, 5.3, 4.1, 3.7, 25.8, 16.0, 8.5, 5.6, 4.2, 2.3, 1.9, 1.4, 53.1, 41.3, 29.1, 20.2, 13.1, 10.8, 8.9, 4.2, 42.6, 29.9, 18.2, 11.9, 7.6, 4.5, 1.9, 1.5, 36.8, 29.4, 20.6, 14.7, 10.4, 8.0, 6.3, 3.9, 75.7, 55.4, 34.5, 22.0, 13.0, 7.9, 2.3, 1.7, 73.3, 45.0, 25.0, 16.7, 13.3, 8.3, 6.7, 5.0, 75.2, 52.9, 32.4, 20.6, 13.0, 8.0, 3.4, 2.5, 78.4, 61.9, 43.3, 29.9, 19.4, 15.7, 12.7, 6.0, 73.6, 62.3, 47.2, 34.0, 24.5, 17.0, 11.3, 11.3, 76.7, 61.9, 44.4, 31.2, 21.2, 16.4, 12.2, 7.4, 21.7, 20.3, 70.4, 45.3, 26.5, 18.5, 11.1, 9.1, 6.6, 5.2, 70.5, 49.7, 35.4, 23.6, 18.1, 13.9, 10.8, 6.2)
+var float[] NQ_F5 = array.from(72.0, 22.3, 25.8, 65.3, 55.9, 38.2, 23.6, 14.6, 8.5, 5.3, 3.0, 2.0, 24.7, 17.9, 13.1, 9.4, 6.6, 4.7, 3.3, 2.3, 25.3, 15.5, 10.5, 6.8, 4.3, 2.8, 2.1, 1.4, 51.8, 38.2, 26.8, 19.4, 14.0, 9.7, 6.8, 5.0, 42.0, 27.9, 17.6, 11.0, 6.5, 4.2, 2.6, 1.7, 37.1, 27.1, 19.3, 13.9, 9.9, 6.9, 4.9, 3.5, 74.8, 51.3, 31.4, 19.3, 10.9, 6.9, 3.8, 2.4, 71.0, 43.0, 28.0, 18.5, 12.7, 8.0, 5.4, 3.2, 73.9, 49.4, 30.6, 19.1, 11.3, 7.1, 4.2, 2.6, 76.4, 56.5, 39.7, 28.7, 20.9, 14.5, 10.1, 7.5, 74.0, 53.8, 39.0, 28.5, 20.2, 13.8, 9.8, 5.8, 75.7, 55.6, 39.4, 28.6, 20.7, 14.2, 10.0, 7.0, 19.3, 21.4, 58.5, 37.1, 27.6, 17.7, 10.5, 7.1, 6.1, 5.4, 71.0, 49.8, 36.6, 25.1, 16.5, 12.5, 9.2, 7.6)
+var float[] NQ_F15 = array.from(69.0, 22.7, 27.2, 60.7, 53.5, 36.4, 22.0, 13.7, 7.7, 4.6, 2.7, 1.8, 22.6, 16.1, 11.8, 8.6, 5.7, 4.1, 2.9, 2.1, 23.2, 14.5, 9.6, 6.2, 4.0, 2.7, 1.9, 1.4, 48.7, 35.1, 25.0, 17.7, 12.7, 8.9, 6.1, 4.5, 39.7, 26.4, 16.4, 10.2, 6.0, 3.7, 2.4, 1.6, 34.5, 24.8, 17.8, 12.7, 8.8, 6.3, 4.3, 3.2, 74.8, 51.2, 30.7, 19.0, 10.5, 6.3, 3.6, 2.3, 67.7, 41.9, 28.2, 18.0, 11.5, 7.6, 4.9, 3.3, 73.1, 48.9, 30.1, 18.7, 10.7, 6.6, 3.9, 2.5, 77.5, 55.9, 39.9, 28.3, 20.4, 14.4, 9.7, 7.2, 72.6, 52.8, 39.1, 28.6, 18.8, 13.7, 9.2, 6.1, 76.0, 54.9, 39.6, 28.4, 19.8, 14.1, 9.5, 6.9, 18.2, 18.7, 59.9, 37.3, 25.0, 16.5, 11.8, 8.0, 8.0, 6.1, 69.4, 46.8, 32.8, 22.6, 15.3, 10.6, 8.5, 7.2)
+var float[] NQ_R5 = array.from(76.1, 18.6, 24.2, 64.7, 54.7, 34.8, 18.6, 11.7, 5.3, 2.4, 1.6, 0.8, 19.8, 14.6, 10.1, 5.7, 4.5, 2.8, 2.4, 2.0, 20.0, 12.6, 7.0, 4.7, 2.3, 1.4, 1.4, 0.9, 47.9, 37.7, 27.4, 20.5, 14.9, 9.3, 4.2, 2.3, 38.5, 24.5, 13.2, 8.4, 3.9, 1.9, 1.5, 0.9, 32.9, 25.3, 18.2, 12.6, 9.3, 5.8, 3.2, 2.2, 69.7, 43.6, 22.9, 13.8, 6.4, 2.7, 1.6, 1.1, 65.4, 42.3, 21.2, 13.5, 7.7, 3.8, 3.8, 1.9, 68.8, 43.3, 22.5, 13.8, 6.7, 2.9, 2.1, 1.2, 71.9, 56.1, 41.7, 30.9, 22.3, 13.7, 6.5, 3.6, 63.0, 43.5, 30.4, 17.4, 15.2, 10.9, 8.7, 6.5, 69.7, 53.0, 38.9, 27.6, 20.5, 13.0, 7.0, 4.3, 13.8, 16.3, 58.5, 37.1, 27.6, 17.7, 10.5, 7.1, 6.1, 5.4, 71.0, 49.8, 36.6, 25.1, 16.5, 12.5, 9.2, 7.6)
+var float[] NQ_R15 = array.from(72.5, 17.4, 25.6, 57.2, 51.0, 33.2, 16.2, 11.3, 4.5, 2.4, 1.2, 0.8, 18.2, 13.4, 9.3, 5.3, 4.0, 2.8, 2.4, 2.0, 19.1, 11.6, 5.6, 4.2, 1.4, 1.4, 1.4, 0.9, 45.6, 34.4, 25.6, 18.1, 13.5, 7.4, 3.7, 1.9, 36.1, 23.2, 11.3, 8.0, 3.0, 1.9, 1.3, 0.9, 31.0, 23.2, 16.9, 11.3, 8.4, 5.0, 3.0, 1.9, 68.7, 44.7, 21.2, 14.5, 5.6, 2.8, 1.1, 1.1, 60.0, 36.4, 14.5, 10.9, 3.6, 3.6, 3.6, 1.8, 66.7, 42.7, 19.7, 13.7, 5.1, 3.0, 1.7, 1.3, 78.0, 58.5, 43.9, 30.9, 22.8, 13.0, 6.5, 3.3, 65.1, 46.5, 32.6, 18.6, 14.0, 11.6, 9.3, 7.0, 74.7, 55.4, 41.0, 27.7, 20.5, 12.7, 7.2, 4.2, 15.7, 15.7, 59.9, 37.3, 25.0, 16.5, 11.8, 8.0, 8.0, 6.1, 69.4, 46.8, 32.8, 22.6, 15.3, 10.6, 8.5, 7.2)
+
+// ---------- Helpers ----------
+lblSize() =>
+    lblSizeIn == "Tiny" ? size.tiny : lblSizeIn == "Normal" ? size.normal : size.small
+
+pct(float x) =>
+    str.tostring(math.round(x)) + "%"
+
+lvlK(int i) =>
+    0.25 * (i + 1)
+
+isVisible(int i) =>
+    showQuarter or i % 2 == 1
+
+lvlName(int i) =>
+    float k = lvlK(i)
+    "fib " + str.tostring(1.0 + k, "0.0#")
+
+uncOdds(float[] t, int b, int s, int i) =>
+    t.get(4 + (b * 2 + s) * 8 + i)
+
+brkOdds(float[] t, int s, int g, int i) =>
+    t.get(52 + (s * 3 + g) * 8 + i)
+
+otherOdds(float[] t, int s) =>
+    t.get(100 + s)
+
+revOdds(float[] t, int s, int i) =>
+    t.get(102 + s * 8 + i)
+
+// chance of level i given the highest reached level hk (hk = -1: nothing reached yet)
+condOdds(float vi, float vhk, int hk) =>
+    hk < 0 ? vi : vhk > 0 ? math.min(100.0, vi / vhk * 100.0) : 0.0
+
+// ---------- Symbol, period, timeframe ----------
+string tk     = str.upper(syminfo.ticker)
+string rt     = str.upper(syminfo.root)
+bool   autoNQ = rt == "NQ" or rt == "MNQ" or str.startswith(tk, "NQ") or str.startswith(tk, "MNQ")
+bool   isNQ   = symIn == "NQ" or (symIn == "Auto" and autoNQ)
+bool   recent = perIn == "2025-26"
+int    tfSec  = timeframe.in_seconds()
+bool   use15  = tfSec >= 900
+bool   tfOk   = timeframe.isintraday and tfSec <= 900
+float[] T = isNQ ? (recent ? (use15 ? NQ_R15 : NQ_R5) : (use15 ? NQ_F15 : NQ_F5)) : (recent ? (use15 ? ES_R15 : ES_R5) : (use15 ? ES_F15 : ES_F5))
+
+// ---------- Time ----------
+int  mins     = hour(time, TZ) * 60 + minute(time, TZ)
+int  cm       = hour(time_close, TZ) * 60 + minute(time_close, TZ)
+bool inRange  = tfOk and mins >= START_MIN and mins < END_MIN
+bool prevIn   = bar_index > 0 ? inRange[1] : false
+bool startBar = inRange and not prevIn
+bool lastBar  = inRange and cm >= END_MIN
+int  endT     = timestamp(TZ, year(time, TZ), month(time, TZ), dayofmonth(time, TZ), 16, 0)
+
+// ---------- State ----------
+var float H = na
+var float L = na
+var float M = na
+var float W = na
+var int   bias = 0
+var int   t0 = na
+var bool  ready = false
+var int   state = 0     // 0 no break yet, 1 broken, 2 back inside after the break, 3 other side broke
+var int   brkSide = 0   // 1 = first break up, -1 = first break down
+
+var bool[]  upR = array.new<bool>(8, false)
+var bool[]  dnR = array.new<bool>(8, false)
+var line[]  upL = array.new<line>(8)
+var line[]  dnL = array.new<line>(8)
+var label[] upO = array.new<label>(8)
+var label[] dnO = array.new<label>(8)
+var label[] upN = array.new<label>(8)
+var label[] dnN = array.new<label>(8)
+var line  hiLn = na
+var line  loLn = na
+var line  midLn = na
+var label hiLb = na
+var label loLb = na
+var label midLb = na
+
+// history (for "Days To Keep")
+var line[]  allLines  = array.new<line>()
+var label[] allLabels = array.new<label>()
+var box[]   allBoxes  = array.new<box>()
+var int[]   dayL  = array.new<int>()
+var int[]   dayLb = array.new<int>()
+var int[]   dayB  = array.new<int>()
+
+// ---------- New range ----------
+if startBar
+    H := high
+    L := low
+    M := na
+    W := na
+    bias := 0
+    t0 := time
+    ready := false
+    state := 0
+    brkSide := 0
+    upR := array.new<bool>(8, false)
+    dnR := array.new<bool>(8, false)
+    upL := array.new<line>(8)
+    dnL := array.new<line>(8)
+    upO := array.new<label>(8)
+    dnO := array.new<label>(8)
+    upN := array.new<label>(8)
+    dnN := array.new<label>(8)
+    hiLn := na
+    loLn := na
+    midLn := na
+    hiLb := na
+    loLb := na
+    midLb := na
+
+if inRange and not na(H)
+    H := math.max(H, high)
+    L := math.min(L, low)
+
+// ---------- Range complete: draw everything ----------
+if lastBar and barstate.isconfirmed and not ready and not na(H) and H > L
+    W := H - L
+    M := (H + L) / 2
+    bias := close > M ? 1 : close < M ? -1 : 0
+    ready := true
+    int t1 = time_close
+    int nL = 0
+    int nLb = 0
+    int nB = 0
+    color clear = color.new(color.black, 100)
+    if showShade and bias != 0
+        allBoxes.push(box.new(left = t0, top = bias == 1 ? H : M, right = endT, bottom = bias == 1 ? M : L, border_color = clear, border_width = 0, xloc = xloc.bar_time, bgcolor = bias == 1 ? colBull : colBear))
+        nB += 1
+    if showRange
+        hiLn := line.new(t0, H, endT, H, xloc = xloc.bar_time, color = colHi, width = 2)
+        loLn := line.new(t0, L, endT, L, xloc = xloc.bar_time, color = colLo, width = 2)
+        hiLb := label.new(endT, H, RNG + " High", xloc = xloc.bar_time, style = label.style_label_left, color = clear, textcolor = colHi, size = lblSize())
+        loLb := label.new(endT, L, RNG + " Low", xloc = xloc.bar_time, style = label.style_label_left, color = clear, textcolor = colLo, size = lblSize())
+        allLines.push(hiLn)
+        allLines.push(loLn)
+        allLabels.push(hiLb)
+        allLabels.push(loLb)
+        nL += 2
+        nLb += 2
+    if showMid or showBias
+        string bTxt = "Mid"
+        if showBias
+            bTxt := bias == 1 ? "Closed above mid · high breaks first " + pct(T.get(0)) : bias == -1 ? "Closed below mid · low breaks first " + pct(T.get(3)) : "Mid · NEUTRAL (closed on mid)"
+        color bCol = bias == 1 ? colHi : bias == -1 ? colLo : colMid
+        if showMid
+            midLn := line.new(t0, M, endT, M, xloc = xloc.bar_time, color = colMid, style = line.style_dashed, width = 1)
+            allLines.push(midLn)
+            nL += 1
+        midLb := label.new(endT, M, bTxt, xloc = xloc.bar_time, style = label.style_label_left, color = clear, textcolor = bCol, size = lblSize())
+        allLabels.push(midLb)
+        nLb += 1
+    if showExt
+        for i = 0 to 7
+            if isVisible(i)
+                float yU = H + lvlK(i) * W
+                float yD = L - lvlK(i) * W
+                line lu = line.new(t1, yU, endT, yU, xloc = xloc.bar_time, color = colUp, style = line.style_dotted, width = 1)
+                line ld = line.new(t1, yD, endT, yD, xloc = xloc.bar_time, color = colDn, style = line.style_dotted, width = 1)
+                upL.set(i, lu)
+                dnL.set(i, ld)
+                allLines.push(lu)
+                allLines.push(ld)
+                nL += 2
+                if showOdds
+                    label ou = label.new(endT, yU, "", xloc = xloc.bar_time, style = label.style_label_left, color = clear, textcolor = colUp, size = lblSize())
+                    label od = label.new(endT, yD, "", xloc = xloc.bar_time, style = label.style_label_left, color = clear, textcolor = colDn, size = lblSize())
+                    upO.set(i, ou)
+                    dnO.set(i, od)
+                    allLabels.push(ou)
+                    allLabels.push(od)
+                    nLb += 2
+                if showNames
+                    label nu = label.new(t1, yU, lvlName(i), xloc = xloc.bar_time, style = label.style_label_lower_left, color = clear, textcolor = colTxt, size = size.tiny)
+                    label nd = label.new(t1, yD, lvlName(i), xloc = xloc.bar_time, style = label.style_label_upper_left, color = clear, textcolor = colTxt, size = size.tiny)
+                    upN.set(i, nu)
+                    dnN.set(i, nd)
+                    allLabels.push(nu)
+                    allLabels.push(nd)
+                    nLb += 2
+    dayL.push(nL)
+    dayLb.push(nLb)
+    dayB.push(nB)
+    while dayL.size() > keepDays
+        int a = dayL.shift()
+        int b = dayLb.shift()
+        int c = dayB.shift()
+        if a > 0
+            for j = 1 to a
+                if allLines.size() > 0
+                    line.delete(allLines.shift())
+        if b > 0
+            for j = 1 to b
+                if allLabels.size() > 0
+                    label.delete(allLabels.shift())
+        if c > 0
+            for j = 1 to c
+                if allBoxes.size() > 0
+                    box.delete(allBoxes.shift())
+
+// ---------- After the range: breaks and reaches on closes ----------
+bool postBar = ready and tfOk and mins >= END_MIN and cm <= 960
+if postBar and barstate.isconfirmed
+    float c = close
+    for i = 0 to 7
+        if c >= H + lvlK(i) * W
+            upR.set(i, true)
+        if c <= L - lvlK(i) * W
+            dnR.set(i, true)
+    if state == 0
+        if c > H
+            state := 1
+            brkSide := 1
+        else if c < L
+            state := 1
+            brkSide := -1
+    else if state == 1
+        if (brkSide == 1 and c <= H) or (brkSide == -1 and c >= L)
+            state := 2
+    else if state == 2
+        if (brkSide == 1 and c < L) or (brkSide == -1 and c > H)
+            state := 3
+        else if (brkSide == 1 and c > H) or (brkSide == -1 and c < L)
+            state := 1
+
+// ---------- Live label text ----------
+int bIdx  = bias == 1 ? 0 : bias == -1 ? 1 : 2
+int gIdx  = bias == 0 ? 2 : brkSide == bias ? 0 : 1
+int fsIdx = brkSide == 1 ? 0 : 1
+
+hiReached(bool[] r) =>
+    int hk = -1
+    for i = 0 to 7
+        if r.get(i)
+            hk := i
+    hk
+
+levelText(int s, int i, int hk, bool reached) =>
+    int sd = s == 0 ? 1 : -1
+    bool dim = (state == 1 and sd != brkSide) or (state == 3 and sd == brkSide)
+    string txt = ""
+    if reached
+        txt := "✓"
+    else if dim
+        txt := ""
+    else if state == 0
+        txt := pct(uncOdds(T, bIdx, s, i))
+    else if state == 3
+        txt := pct(condOdds(revOdds(T, s, i), hk >= 0 ? revOdds(T, s, hk) : 0.0, hk))
+    else if sd == brkSide
+        txt := pct(condOdds(brkOdds(T, s, gIdx, i), hk >= 0 ? brkOdds(T, s, gIdx, hk) : 0.0, hk))
+    else
+        // back inside after a break the other way: other side must break first, then reach this level
+        txt := pct(otherOdds(T, fsIdx) * revOdds(T, s, i) / 100.0)
+    [txt, dim]
+
+paint(int s, line ln, label ol, label nl, string txt, bool dim, bool reached) =>
+    color base = s == 0 ? colUp : colDn
+    bool hide = dim and otherMode == "Hide"
+    color lc = hide ? color.new(base, 100) : dim ? color.new(base, 80) : base
+    if not na(ln)
+        line.set_color(ln, lc)
+    if not na(ol)
+        label.set_text(ol, hide ? "" : txt)
+        label.set_textcolor(ol, reached ? (dim ? color.new(colHit, 60) : colHit) : base)
+    if not na(nl)
+        label.set_textcolor(nl, hide ? color.new(colTxt, 100) : dim ? color.new(colTxt, 70) : colTxt)
+
+if ready and tfOk and mins >= START_MIN and cm <= 960
+    int hkU = hiReached(upR)
+    int hkD = hiReached(dnR)
+    for i = 0 to 7
+        if isVisible(i)
+            bool rU = upR.get(i)
+            bool rD = dnR.get(i)
+            [tU, dU] = levelText(0, i, hkU, rU)
+            [tD, dD] = levelText(1, i, hkD, rD)
+            paint(0, upL.get(i), upO.get(i), upN.get(i), tU, dU, rU)
+            paint(1, dnL.get(i), dnO.get(i), dnN.get(i), tD, dD, rD)
+    if not na(hiLb)
+        string hT = RNG + " High"
+        if state >= 1 and brkSide == 1
+            hT := RNG + " High · broke ✓"
+        else if state == 2 and brkSide == -1
+            hT := RNG + " High · breaks " + pct(otherOdds(T, 1))
+        else if state == 3 and brkSide == -1
+            hT := RNG + " High · broke ✓"
+        label.set_text(hiLb, hT)
+    if not na(loLb)
+        string lT = RNG + " Low"
+        if state >= 1 and brkSide == -1
+            lT := RNG + " Low · broke ✓"
+        else if state == 2 and brkSide == 1
+            lT := RNG + " Low · breaks " + pct(otherOdds(T, 0))
+        else if state == 3 and brkSide == 1
+            lT := RNG + " Low · broke ✓"
+        label.set_text(loLb, lT)

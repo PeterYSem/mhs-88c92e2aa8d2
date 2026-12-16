@@ -1,0 +1,230 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/ MPL-2.0
+//@version=6
+// ZHUGE NY OPENS · midnight, 8:30, 9:30 and 10:00 ET opens · no table, odds sit on the lines (ES / MES only)
+// Odds: Databento ES 5m, 10:00–16:00 ET, roll days and holidays left out.
+//   Full history 2010-06 to 2026-12 (3,931 days) · "2025-26" toggle: 2025-01 to 2026-12 (462 days)
+//   Distance = points from the 10:00 open to the level. Hit = wick touches the line. Close = 5m candle closes at or through it.
+indicator("Zhuge NY Opens", "Zhuge NY Opens", overlay = true, max_lines_count = 500, max_labels_count = 500)
+
+// --- Constants ---
+string TZ = "America/New_York"
+
+// --- Inputs ---
+grpL = "Levels"
+showMidnight = input.bool(true, "Midnight Open", group = grpL)
+show0830     = input.bool(true, "8:30 Open",     group = grpL)
+show0930     = input.bool(true, "9:30 Open",     group = grpL)
+show1000     = input.bool(true, "10:00 Open",    group = grpL)
+showPrev     = input.bool(true, "Show Previous Days", group = grpL, tooltip = "Keep earlier days' lines on the chart. Each line always ends at its own 16:00 ET.")
+keepDays     = input.int(10, "Previous Days To Keep", minval = 1, maxval = 60, group = grpL, tooltip = "How many earlier days stay on the chart when Show Previous Days is on. Older lines and labels are deleted.")
+
+grpO = "Odds (ES / MES only)"
+showOdds   = input.bool(true, "Show Odds On Lines", group = grpO, tooltip = "From 10:00 to 16:00 ET, put the ES odds on the midnight, 8:30 and 9:30 lines, and from 11:00 the 10:00 line's bias.")
+useRecent  = input.bool(false, "Use 2025-26 Odds", group = grpO, tooltip = "Off = full history 2010–2026. On = 2025–2026 only.")
+oddsOnAll  = input.bool(false, "Also Show ES Odds On Other Symbols", group = grpO, tooltip = "By default the odds only show on ES and MES.")
+
+grpS = "Style"
+lineColor  = input.color(#787b86, "Line Color",  group = grpS)
+textColor  = input.color(#787b86, "Label Color", group = grpS)
+lineWidth  = input.int(2, "Line Width", minval = 1, maxval = 5, group = grpS)
+lineStyleIn = input.string("Dotted", "Line Style", options = ["Solid", "Dashed", "Dotted"], group = grpS)
+labelSizeIn = input.string("Small", "Label Size", options = ["Tiny", "Small", "Normal"], group = grpS)
+
+// --- Odds tables: bucket 0 <5 pts, 1 = 5–10, 2 = 10–20, 3 = 20–40, 4 = 40+ (touch / close out of 100) ---
+// Full history, 5m
+var MT_F = array.from(84, 55, 45, 33, 22)
+var MC_F = array.from(76, 50, 40, 30, 20)
+var ET_F = array.from(83, 60, 54, 47, 20)
+var EC_F = array.from(75, 55, 50, 44, 19)
+var NT_F = array.from(83, 63, 59, 49, 35)
+var NC_F = array.from(75, 58, 54, 42, 35)
+// 2025-26, 5m
+var MT_R = array.from(93, 78, 69, 39, 21)
+var MC_R = array.from(82, 72, 63, 34, 21)
+var ET_R = array.from(92, 81, 65, 53, 23)
+var EC_R = array.from(81, 74, 62, 47, 20)
+var NT_R = array.from(90, 80, 62, 50, 29)
+var NC_R = array.from(85, 72, 58, 42, 29)
+// After a wick touch: closed through afterwards (full / recent). 10:00 line: 11:00 above stays above, 11:00 below stays below.
+THRU_F  = 89
+THRU_R  = 90
+ABOVE_F = 71
+BELOW_F = 63
+ABOVE_R = 73
+BELOW_R = 68
+
+// --- Helpers ---
+lineStyle() =>
+    lineStyleIn == "Solid" ? line.style_solid : lineStyleIn == "Dashed" ? line.style_dashed : line.style_dotted
+
+lblSize() =>
+    labelSizeIn == "Tiny" ? size.tiny : labelSizeIn == "Normal" ? size.normal : size.small
+
+bucket(float d) =>
+    d < 5 ? 0 : d < 10 ? 1 : d < 20 ? 2 : d < 40 ? 3 : 4
+
+// idx: 0 = Midnight, 1 = 8:30, 2 = 9:30
+touchOdds(int idx, int b) =>
+    idx == 0 ? (useRecent ? MT_R.get(b) : MT_F.get(b)) : idx == 1 ? (useRecent ? ET_R.get(b) : ET_F.get(b)) : (useRecent ? NT_R.get(b) : NT_F.get(b))
+
+closeOdds(int idx, int b) =>
+    idx == 0 ? (useRecent ? MC_R.get(b) : MC_F.get(b)) : idx == 1 ? (useRecent ? EC_R.get(b) : EC_F.get(b)) : (useRecent ? NC_R.get(b) : NC_F.get(b))
+
+// --- Time ---
+int  mins      = hour(time, TZ) * 60 + minute(time, TZ)
+int  prevMins  = nz(mins[1], mins)
+int  ymd       = year(time, TZ) * 10000 + month(time, TZ) * 100 + dayofmonth(time, TZ)
+bool newDay    = ymd != nz(ymd[1], ymd)
+int  tfSec     = timeframe.in_seconds()
+bool intraday  = timeframe.isintraday
+bool isEs      = syminfo.root == "ES" or syminfo.root == "MES" or syminfo.ticker == "ES" or syminfo.ticker == "MES"   // app: syminfo.root is empty, ticker is "ES"
+bool oddsOk    = showOdds and (isEs or oddsOnAll)
+
+// The candle that opens at the target minute, or the first candle after it within one bar length
+isAt(int target) =>
+    intraday and mins >= target and (newDay or prevMins < target) and (mins - target) * 60 < tfSec
+
+bool at1000 = isAt(600)
+// The candle that closes at 11:00 ET (its close is the 11:00 close)
+bool end1100 = intraday and hour(time_close, TZ) == 11 and minute(time_close, TZ) == 0
+
+// --- State ---
+var array<line>  allLines  = array.new<line>()
+var array<label> allLabels = array.new<label>()
+var array<int>   dayCount  = array.new<int>()
+
+var line  lnMid = na
+var line  ln830 = na
+var line  ln930 = na
+var line  ln100 = na
+var label lbMid = na
+var label lb830 = na
+var label lb930 = na
+var label lb100 = na
+var float pxMid = na
+var float px830 = na
+var float px930 = na
+var float px100 = na
+var float open1000 = na
+var bool  tchMid = false
+var bool  tch830 = false
+var bool  tch930 = false
+var int   side11 = 0
+
+// --- New day: trim history ---
+if newDay and bar_index > 0
+    dayCount.push(0)
+    if not showPrev
+        while allLines.size() > 0
+            line.delete(allLines.pop())
+        while allLabels.size() > 0
+            label.delete(allLabels.pop())
+        dayCount.clear()
+        dayCount.push(0)
+    else
+        while dayCount.size() > keepDays + 1
+            int n = dayCount.shift()
+            if n > 0
+                for i = 1 to n
+                    if allLines.size() > 0
+                        line.delete(allLines.shift())
+                    if allLabels.size() > 0
+                        label.delete(allLabels.shift())
+    // reset today's state
+    pxMid := na
+    px830 := na
+    px930 := na
+    px100 := na
+    open1000 := na
+    tchMid := false
+    tch830 := false
+    tch930 := false
+    side11 := 0
+    lnMid := na
+    ln830 := na
+    ln930 := na
+    ln100 := na
+    lbMid := na
+    lb830 := na
+    lb930 := na
+    lb100 := na
+
+if dayCount.size() == 0
+    dayCount.push(0)
+
+int endT = timestamp(TZ, year(time, TZ), month(time, TZ), dayofmonth(time, TZ), 16, 0)
+
+// --- Draw each level flat from its own time to 16:00 ET, as soon as it is known ---
+if showMidnight and isAt(0)
+    pxMid := open
+    lnMid := line.new(time, open, endT, open, xloc = xloc.bar_time, color = lineColor, style = lineStyle(), width = lineWidth)
+    lbMid := label.new(endT, open, "Midnight Open", xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.black, 100), textcolor = textColor, size = lblSize())
+    allLines.push(lnMid)
+    allLabels.push(lbMid)
+    dayCount.set(dayCount.size() - 1, dayCount.last() + 1)
+
+if show0830 and isAt(510)
+    px830 := open
+    ln830 := line.new(time, open, endT, open, xloc = xloc.bar_time, color = lineColor, style = lineStyle(), width = lineWidth)
+    lb830 := label.new(endT, open, "8:30 Open", xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.black, 100), textcolor = textColor, size = lblSize())
+    allLines.push(ln830)
+    allLabels.push(lb830)
+    dayCount.set(dayCount.size() - 1, dayCount.last() + 1)
+
+if show0930 and isAt(570)
+    px930 := open
+    ln930 := line.new(time, open, endT, open, xloc = xloc.bar_time, color = lineColor, style = lineStyle(), width = lineWidth)
+    lb930 := label.new(endT, open, "9:30 Open", xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.black, 100), textcolor = textColor, size = lblSize())
+    allLines.push(ln930)
+    allLabels.push(lb930)
+    dayCount.set(dayCount.size() - 1, dayCount.last() + 1)
+
+if show1000 and at1000
+    px100 := open
+    open1000 := open
+    ln100 := line.new(time, open, endT, open, xloc = xloc.bar_time, color = lineColor, style = lineStyle(), width = lineWidth)
+    lb100 := label.new(endT, open, "10:00 Open", xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.black, 100), textcolor = textColor, size = lblSize())
+    allLines.push(ln100)
+    allLabels.push(lb100)
+    dayCount.set(dayCount.size() - 1, dayCount.last() + 1)
+
+// --- Track wick touches from 10:00 to 16:00 ET ---
+bool inWindow = intraday and mins >= 600 and mins < 960
+if inWindow
+    if not na(pxMid) and low <= pxMid and high >= pxMid
+        tchMid := true
+    if not na(px830) and low <= px830 and high >= px830
+        tch830 := true
+    if not na(px930) and low <= px930 and high >= px930
+        tch930 := true
+
+// Use the finished 11:00 close only (study excluded exact ties, so a tie keeps the plain label)
+if end1100 and barstate.isconfirmed and not na(open1000) and side11 == 0
+    side11 := close > open1000 ? 1 : close < open1000 ? -1 : 0
+
+// --- Label text ---
+oddsText(string name, int idx, float lvl, bool touched) =>
+    string t = name
+    if oddsOk and not na(open1000) and not na(lvl)
+        float d = math.abs(open1000 - lvl)
+        if touched or d == 0
+            t := name + " · touched · closes through " + str.tostring(useRecent ? THRU_R : THRU_F) + "/100"
+        else
+            int b = bucket(d)
+            t := name + " · hit " + str.tostring(touchOdds(idx, b)) + " · close " + str.tostring(closeOdds(idx, b)) + " / 100"
+    t
+
+bool showWin = intraday and mins >= 600 and mins < 960
+
+if showWin
+    if not na(lbMid)
+        label.set_text(lbMid, oddsText("Midnight Open", 0, pxMid, tchMid))
+    if not na(lb830)
+        label.set_text(lb830, oddsText("8:30 Open", 1, px830, tch830))
+    if not na(lb930)
+        label.set_text(lb930, oddsText("9:30 Open", 2, px930, tch930))
+
+bool after11 = intraday and mins >= 660 and mins < 960
+if after11 and not na(lb100) and oddsOk and side11 != 0
+    string t10 = side11 == 1 ? "10:00 Open · 11:00 above → stays above " + str.tostring(useRecent ? ABOVE_R : ABOVE_F) + "/100" : "10:00 Open · 11:00 below → stays below " + str.tostring(useRecent ? BELOW_R : BELOW_F) + "/100"
+    label.set_text(lb100, t10)

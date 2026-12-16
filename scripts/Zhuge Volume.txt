@@ -1,0 +1,9 @@
+//@version=6
+// ZHUGE VOLUME  ·  volume columns in their own bottom pane with a 20-candle average line. Works on 5m and 15m.
+indicator("Zhuge Volume", overlay = false)
+len  = input.int(20, "Average length", minval = 1)
+cUp  = input.color(#d4af37, "Up candle")
+cDn  = input.color(#b3261e, "Down candle")
+cAvg = input.color(#4c8dff, "Average line")
+plot(volume, "Volume", close >= open ? color.new(cUp, 45) : color.new(cDn, 45), style = plot.style_columns)
+plot(ta.sma(volume, len), "20-candle average", cAvg, 2)

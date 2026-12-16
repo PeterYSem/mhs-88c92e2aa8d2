@@ -1,0 +1,443 @@
+//@version=6
+// ZHUGE BIAS  ·  NY session 9:30–16:00 ET  ·  made for the 5m and 15m charts, and works in replay (only past and current candles are used)
+// BIAS (the red / green shading) comes only from the 15m ORB and the IB — nothing else can change it:
+//   9:45 to 10:30  →  15m ORB (9:30–9:45, wick high / low). Bias = CLOSE of the last candle in the range vs the ORB mid
+//                     (5m chart: the 9:40 candle, which closes at 9:45  ·  15m chart: the 9:30 candle).
+//   10:30 to 16:00 →  IB (9:30–10:30, wick high / low). Bias = CLOSE of the last IB candle (closes at 10:30) vs the IB mid
+//                     (5m chart: the 10:25 candle  ·  15m chart: the 10:15 candle).
+//   Close above the mid = bullish: green from the mid to the high.  Close below = bearish: red from the mid to the low.
+// ODDS sit on the line they talk about, ORB only (Databento ES / NQ 1m, 2010–2026, closes):
+//   ORB close above mid → the high breaks first ES 66 / 100  ·  NQ 68 / 100
+//   ORB close below mid → the low breaks first  ES 62 / 100  ·  NQ 61 / 100
+//   After 10:30 the IB shading is a bias only — no odds label.
+// MAP LINES AND TAGS (each has its own switch; none of them ever changes the red / green shading):
+//   EMAs (length editable): 20 and 200 on, 7 / 50 / 100 off  ·  9:30 VWAP and 6 PM VWAP (+ 1σ band, MD VP Vwap method)
+//   6 PM VWAP note when the IB sits above it: IB high first ES 65 / 100, NQ 65 / 100 (clear of the VWAP by 25% of the IB height)
+//   PDH / PDL (prior RTH wicks, Monday uses Friday)
+//   Inside day (prior day's RTH range inside the day before it): that range shaded blue-grey + its midline + the odds tag
+//   Outside day (prior day took out both the high and the low of the day before): tag only, "untested"
+//   LuxAlgo TPAL (sensitivity 0, resets 9:30): background only, "coin flip 42-54". Off by default.
+// Clean: no tables, no dashboard. ES / MES / SPY use the ES numbers, NQ / MNQ / QQQ the NQ numbers (auto).
+indicator("Zhuge Bias", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+
+grpB = "Bias (ORB → IB)"
+showORB  = input.bool(true, "15m ORB bias: 9:45 to 10:30", group = grpB)
+showIB   = input.bool(true, "IB bias: 10:30 to 16:00", group = grpB)
+showOdds = input.bool(true, "Odds label on the ORB line", group = grpB)
+grpM = "Map lines and tags (never change the bias)"
+showPD   = input.bool(true, "PDH / PDL (prior RTH wicks)", group = grpM)
+showIns  = input.bool(true, "Inside day: shade the range + midline + odds", group = grpM)
+showOut  = input.bool(true, "Outside day tag (untested)", group = grpM)
+showE1   = input.bool(false, "EMA 1 (default 7)", group = grpM)
+len1     = input.int(7, "EMA 1 length", minval = 1, group = grpM)
+showE2   = input.bool(true, "EMA 2 (default 20)", group = grpM)
+len2     = input.int(20, "EMA 2 length", minval = 1, group = grpM)
+showE3   = input.bool(false, "EMA 3 (default 50)", group = grpM)
+len3     = input.int(50, "EMA 3 length", minval = 1, group = grpM)
+showE4   = input.bool(false, "EMA 4 (default 100)", group = grpM)
+len4     = input.int(100, "EMA 4 length", minval = 1, group = grpM)
+showE5   = input.bool(true, "EMA 5 (default 200)", group = grpM)
+len5     = input.int(200, "EMA 5 length", minval = 1, group = grpM)
+showV930 = input.bool(false, "VWAP anchored 9:30", group = grpM)
+showV18  = input.bool(true, "VWAP anchored 6 PM", group = grpM)
+showV18B = input.bool(true, "6 PM VWAP 1σ band", group = grpM)
+showV18N = input.bool(true, "6 PM VWAP note: IB above it", group = grpM)
+showTP   = input.bool(false, "LuxAlgo TPAL (background only)", group = grpM)
+grpV = "VWAP band (MD VP Vwap settings)"
+vSrc    = input.source(hlc3, "Source", group = grpV)
+devMult = input.float(1.0, "Band deviation multiplier", minval = 0.1, step = 0.1, group = grpV)
+grpT = "TPAL (LuxAlgo settings)"
+tpSens  = input.float(0.0, "Sensitivity", minval = 0, step = 0.1, group = grpT)
+tpAtr   = input.int(200, "ATR length", minval = 1, group = grpT)
+grpC = "Style"
+mkt     = input.string("Auto", "Numbers", options = ["Auto", "S&P (ES/SPY)", "Nasdaq (NQ/QQQ)"], group = grpC)
+cBull   = input.color(#089981, "Bullish shading", group = grpC)
+cBear   = input.color(#f23645, "Bearish shading", group = grpC)
+shadeT  = input.int(78, "Shading transparency (0–100)", minval = 0, maxval = 100, group = grpC)
+cOrb    = input.color(#e8c25a, "ORB lines", group = grpC)
+cIb     = input.color(#4c8dff, "IB lines", group = grpC)
+cPd     = input.color(#9a8f78, "PDH / PDL", group = grpC)
+cIns    = input.color(#8fa3b8, "Inside day", group = grpC)
+cOut    = input.color(#c08457, "Outside day tag", group = grpC)
+c930    = input.color(#4c8dff, "9:30 VWAP", group = grpC)
+c18     = input.color(#ff9800, "6 PM VWAP", group = grpC)
+cE1     = input.color(#e0e0e0, "EMA 1", group = grpC)
+cE2     = input.color(#26c6da, "EMA 2", group = grpC)
+cE3     = input.color(#ab47bc, "EMA 3", group = grpC)
+cE4     = input.color(#66bb6a, "EMA 4", group = grpC)
+cE5     = input.color(#ef5350, "EMA 5", group = grpC)
+cTP     = input.color(#9598a1, "TPAL", group = grpC)
+tSize   = input.string(size.small, "Tag size", options = [size.tiny, size.small, size.normal], group = grpC)
+spacing = input.float(0.45, "Tags closer than this (× ATR) move over a column", minval = 0, step = 0.05, group = grpC)
+colBars = input.int(18, "Tag spacing when side by side (18 = normal)", minval = 5, group = grpC)
+
+// ───────── numbers (closes, ES / NQ 1m 2010–2026) ─────────
+symKey = str.upper(syminfo.ticker + "|" + syminfo.root)
+isNQ = mkt == "Nasdaq (NQ/QQQ)" or (mkt == "Auto" and (str.contains(symKey, "NQ") or str.contains(symKey, "QQQ")))
+symTxt  = isNQ ? "NQ" : "ES"
+ORB_UP  = isNQ ? 68 : 66
+ORB_DN  = isNQ ? 61 : 62
+IB_VWAP = 65
+INS_OUT = isNQ ? 86 : 80
+txtUp   = "High breaks first " + symTxt + " " + str.tostring(ORB_UP) + " / 100"
+txtDn   = "Low breaks first " + symTxt + " " + str.tostring(ORB_DN) + " / 100"
+txtVw   = "IB high first " + symTxt + " " + str.tostring(IB_VWAP) + " / 100"
+txtIns  = "Inside day · next day closes beyond its range " + symTxt + " " + str.tostring(INS_OUT) + " / 100 if it opens inside"
+
+TZ = "America/New_York"
+inNY   = not na(time(timeframe.period, "0930-1600:23456", TZ))
+inORB  = not na(time(timeframe.period, "0930-0945:23456", TZ))
+inIB   = not na(time(timeframe.period, "0930-1030:23456", TZ))
+newDay = inNY and (not inNY[1] or dayofmonth(time, TZ) != dayofmonth(time[1], TZ))
+rthEnd = nz(inNY[1]) and (not inNY or newDay)
+sDay   = dayofmonth(time - 18 * 3600000, TZ)
+new18  = not na(sDay[1]) and sDay != sDay[1]
+w = nz(volume) > 0 ? volume : 1.0
+
+fmt(float px) => str.tostring(math.round(px / syminfo.mintick) * syminfo.mintick)
+
+// ───────── VWAPs (same math as Zhuge Desk Indicators / MD VP Vwap: hlc3, volume-weighted, band = 1 stdev) ─────────
+var float a1 = 0.0
+var float a2 = 0.0
+var float av = 0.0
+if newDay
+    a1 := 0.0
+    a2 := 0.0
+    av := 0.0
+if inNY
+    a1 += vSrc * w
+    a2 += vSrc * vSrc * w
+    av += w
+float v930 = inNY and av > 0 ? a1 / av : na
+
+var float b1 = 0.0
+var float b2 = 0.0
+var float bv = 0.0
+if new18
+    b1 := 0.0
+    b2 := 0.0
+    bv := 0.0
+b1 += vSrc * w
+b2 += vSrc * vSrc * w
+bv += w
+float v18 = bv > 0 ? b1 / bv : na
+float d18 = bv > 0 ? math.sqrt(math.max(b2 / bv - v18 * v18, 0)) * devMult : na
+
+// ───────── EMAs ─────────
+e1 = ta.ema(close, len1)
+e2 = ta.ema(close, len2)
+e3 = ta.ema(close, len3)
+e4 = ta.ema(close, len4)
+e5 = ta.ema(close, len5)
+
+// ───────── TPAL (LuxAlgo port: resets 9:30, sensitivity 0) ─────────
+var float tpMax = 0.0
+var float tpLvl = na
+var int   tpDir = 1
+float tpBand = ta.atr(tpAtr) * tpSens
+if newDay
+    tpLvl := close
+    tpMax := volume
+else if inNY
+    tpMax := math.max(volume, tpMax)
+    if math.abs(close - tpLvl) > tpBand
+        tpLvl := tpMax == volume ? close : tpLvl
+if inNY and tpLvl != tpLvl[1] and not na(tpLvl[1])
+    tpDir := tpLvl > tpLvl[1] ? 1 : -1
+float tpPlot = inNY ? tpLvl : na
+color tpCol = tpLvl != tpLvl[1] ? color(na) : (tpDir == 1 ? color.new(cBull, 0) : color.new(cBear, 0))
+
+plot(showV930 ? v930 : na, "9:30 VWAP", newDay ? color(na) : c930, 2)
+plot(showV18 ? v18 : na, "6 PM VWAP", new18 ? color(na) : c18, 2)
+plot(showV18 and showV18B ? v18 + d18 : na, "6 PM VWAP upper", new18 ? color(na) : color.new(c18, 45), 1)
+plot(showV18 and showV18B ? v18 - d18 : na, "6 PM VWAP lower", new18 ? color(na) : color.new(c18, 45), 1)
+plot(showE1 ? e1 : na, "EMA 1", cE1, 1)
+plot(showE2 ? e2 : na, "EMA 2", cE2, 1)
+plot(showE3 ? e3 : na, "EMA 3", cE3, 1)
+plot(showE4 ? e4 : na, "EMA 4", cE4, 1)
+plot(showE5 ? e5 : na, "EMA 5", cE5, 2)
+plot(showTP ? tpPlot : na, "TPAL", tpCol, 2, style = plot.style_linebr)
+
+// ───────── level objects: a line and its tag ─────────
+type Lvl
+    line   ln
+    label  lb
+    string base
+
+newLvl(int t0, float px, color c, string st, string name) =>
+    Lvl.new(line.new(t0, px, time, px, xloc.bar_time, extend.none, c, st, 1),
+            label.new(time, px, name, xloc.bar_time, yloc.price, color(na), label.style_label_left, c, tSize, text.align_left), name)
+
+// a tag that has no line of its own (outside-day tag, map-line name tags)
+newTag(float px, color c, string name) =>
+    Lvl.new(line.new(time, px, time, px, xloc.bar_time, extend.none, color(na), line.style_solid, 1),
+            label.new(time, px, name, xloc.bar_time, yloc.price, color(na), label.style_label_left, c, tSize, text.align_left), name)
+
+method roll(Lvl this) =>
+    if not na(this)
+        this.ln.set_x2(time)
+        this.lb.set_x(time)
+
+// ───────── state ─────────
+var float dH = na
+var float dL = na
+var float dC = na
+var float pdH = na
+var float pdL = na
+var float oH = na
+var float oL = na
+var float oC = na
+var float iH = na
+var float iL = na
+var float iC = na
+var bool  oDrawn = false
+var bool  iDrawn = false
+var int   orbBias = 0
+var int   ibBias = 0
+var Lvl lOH = na
+var Lvl lOL = na
+var Lvl lOM = na
+var Lvl lIH = na
+var Lvl lIL = na
+var Lvl lIM = na
+var Lvl lPH = na
+var Lvl lPL = na
+var Lvl lSM = na
+var float outMid = na
+var int   dayType = 0
+var int   vwapFlag = 0
+var box bxO = na
+var box bxI = na
+var box bxS = na
+var label oddsLb = na
+var bool  orbLive = false
+var bool  ibLive = false
+
+// ───────── end of a regular session: freeze the day, draw the prior-day map ─────────
+if rthEnd and not na(dH)
+    bool ins = not na(pdH) and dH <= pdH and dL >= pdL
+    bool outs = not na(pdH) and dH > pdH and dL < pdL
+    float nH = dH
+    float nL = dL
+    if showPD
+        lPH := newLvl(time, nH, cPd, line.style_solid, "PDH")
+        lPL := newLvl(time, nL, cPd, line.style_solid, "PDL")
+    else
+        lPH := na
+        lPL := na
+    lSM := na
+    bxS := na
+    if showIns and ins
+        bxS := box.new(time, nH, time, nL, border_color = color.new(cIns, 60), border_width = 1, xloc = xloc.bar_time, bgcolor = color.new(cIns, 86))
+        lSM := newLvl(time, (nH + nL) / 2, cIns, line.style_dotted, "Inside mid")
+    outMid := na
+    if showOut and outs
+        outMid := (nH + nL) / 2
+    dayType := ins ? 1 : outs ? -1 : 0
+    pdH := dH
+    pdL := dL
+    lOH := na
+    lOL := na
+    lOM := na
+    lIH := na
+    lIL := na
+    lIM := na
+    bxO := na
+    bxI := na
+    oddsLb := na
+    orbLive := false
+    ibLive := false
+
+// ───────── new regular session ─────────
+if newDay
+    dH := high
+    dL := low
+    oH := high
+    oL := low
+    oC := close
+    iH := high
+    iL := low
+    iC := close
+    oDrawn := false
+    iDrawn := false
+    orbBias := 0
+    ibBias := 0
+    if not na(lSM)
+        label.new(time, (pdH + pdL) / 2, txtIns, xloc.bar_time, yloc.price, color(na), label.style_label_left, cIns, tSize, text.align_left)
+    if not na(outMid)
+        label.new(time, outMid, "Outside day · untested", xloc.bar_time, yloc.price, color(na), label.style_label_left, cOut, tSize, text.align_left)
+    vwapFlag := 0
+else if inNY
+    dH := math.max(dH, high)
+    dL := math.min(dL, low)
+    if inORB
+        oH := math.max(oH, high)
+        oL := math.min(oL, low)
+        oC := close
+    if inIB
+        iH := math.max(iH, high)
+        iL := math.min(iL, low)
+        iC := close
+if inNY
+    dC := close
+    // first candle after the ORB window: the 15m range is complete, the ORB bias is set by the close of its last candle
+    if not inORB and not oDrawn and not na(oH)
+        oDrawn := true
+        float om = (oH + oL) / 2
+        orbBias := oC > om ? 1 : oC < om ? -1 : 0
+        if showORB
+            orbLive := true
+            string tg = orbBias == 1 ? " ▲" : orbBias == -1 ? " ▼" : ""
+            lOH := newLvl(time, oH, cOrb, line.style_solid, "ORB H")
+            lOL := newLvl(time, oL, cOrb, line.style_solid, "ORB L")
+            lOM := newLvl(time, om, cOrb, line.style_dotted, "ORB mid" + tg)
+            if orbBias != 0
+                bxO := box.new(time, orbBias == 1 ? oH : om, time, orbBias == 1 ? om : oL, border_color = color(na), xloc = xloc.bar_time, bgcolor = color.new(orbBias == 1 ? cBull : cBear, shadeT))
+                if showOdds
+                    oddsLb := label.new(time, orbBias == 1 ? oH : oL, orbBias == 1 ? txtUp : txtDn, xloc.bar_time, yloc.price, color(na), label.style_label_right, orbBias == 1 ? cBull : cBear, tSize, text.align_right)
+    // first candle after the IB window (10:30): the IB takes over, bias from the close of the last IB candle
+    if not inIB and not iDrawn and not na(iH)
+        iDrawn := true
+        float im = (iH + iL) / 2
+        ibBias := iC > im ? 1 : iC < im ? -1 : 0
+        if orbLive
+            orbLive := false
+            if not na(bxO)
+                bxO.set_right(time)
+            lOH.ln.set_x2(time)
+            lOL.ln.set_x2(time)
+            lOM.ln.set_x2(time)
+        if showIB
+            ibLive := true
+            string tg = ibBias == 1 ? " ▲" : ibBias == -1 ? " ▼" : ""
+            lIH := newLvl(time, iH, cIb, line.style_solid, "IB H")
+            lIL := newLvl(time, iL, cIb, line.style_solid, "IB L")
+            lIM := newLvl(time, im, cIb, line.style_dotted, "IB mid" + tg)
+            if ibBias != 0
+                bxI := box.new(time, ibBias == 1 ? iH : im, time, ibBias == 1 ? im : iL, border_color = color(na), xloc = xloc.bar_time, bgcolor = color.new(ibBias == 1 ? cBull : cBear, shadeT))
+            // 6 PM VWAP note: the IB sits clear above the 6 PM VWAP (by 25% of the IB height)
+            float vref = v18[1]
+            vwapFlag := na(vref) ? 0 : (iL - vref) >= 0.25 * (iH - iL) ? 1 : (vref - iH) >= 0.25 * (iH - iL) ? -1 : 0
+            if showV18 and showV18N and vwapFlag == 1
+                label.new(time, vref, txtVw, xloc.bar_time, yloc.price, color(na), label.style_label_right, c18, tSize, text.align_right)
+    if orbLive
+        if not na(bxO)
+            bxO.set_right(time)
+        lOH.roll()
+        lOL.roll()
+        lOM.roll()
+        if not na(oddsLb)
+            oddsLb.set_x(time)
+    if ibLive
+        if not na(bxI)
+            bxI.set_right(time)
+        lIH.roll()
+        lIL.roll()
+        lIM.roll()
+if not na(bxS)
+    bxS.set_right(time)
+lPH.roll()
+lPL.roll()
+lSM.roll()
+
+// ───────── map-line name tags (newest candle only) ─────────
+var array<Lvl> mt = array.new<Lvl>()
+if barstate.isfirst
+    for i = 0 to 9
+        mt.push(newTag(close, color.gray, ""))
+var label tpNote = na
+if barstate.isfirst
+    tpNote := label.new(time, close, "", xloc.bar_time, yloc.price, color(na), label.style_label_right, cTP, tSize, text.align_right)
+
+// ───────── tag layout (runs last): close tags move over a column so they never overlap ─────────
+atrGap = ta.atr(14) * spacing
+var array<Lvl> act = array.new<Lvl>()
+var array<float> pxs = array.new_float()
+act.clear()
+pxs.clear()
+if inNY
+    if orbLive
+        act.push(lOH)
+        pxs.push(oH)
+        act.push(lOL)
+        pxs.push(oL)
+        act.push(lOM)
+        pxs.push((oH + oL) / 2)
+    if ibLive
+        act.push(lIH)
+        pxs.push(iH)
+        act.push(lIL)
+        pxs.push(iL)
+        act.push(lIM)
+        pxs.push((iH + iL) / 2)
+if not na(lPH)
+    act.push(lPH)
+    pxs.push(pdH)
+    act.push(lPL)
+    pxs.push(pdL)
+if not na(lSM)
+    act.push(lSM)
+    pxs.push((pdH + pdL) / 2)
+
+if barstate.islast
+    names = array.from("VWAP 9:30", "VWAP 6PM", "+1σ 6PM", "−1σ 6PM", "EMA " + str.tostring(len1), "EMA " + str.tostring(len2), "EMA " + str.tostring(len3), "EMA " + str.tostring(len4), "EMA " + str.tostring(len5), "TPAL")
+    vals  = array.from(v930, v18, v18 + d18, v18 - d18, e1, e2, e3, e4, e5, tpPlot)
+    ons   = array.from(showV930, showV18, showV18 and showV18B, showV18 and showV18B, showE1, showE2, showE3, showE4, showE5, showTP and inNY)
+    cols  = array.from(c930, c18, c18, c18, cE1, cE2, cE3, cE4, cE5, cTP)
+    for i = 0 to names.size() - 1
+        t = mt.get(i)
+        v = vals.get(i)
+        if ons.get(i) and not na(v)
+            string arrow = (i == 0 or i == 1 or i >= 4) ? (close > v ? " ▲" : " ▼") : ""
+            t.lb.set_text(names.get(i) + arrow)
+            t.lb.set_textcolor(cols.get(i))
+            t.base := names.get(i) + arrow
+            act.push(t)
+            pxs.push(v)
+        else
+            t.lb.set_text("")
+    if showTP and inNY and not na(tpPlot)
+        tpNote.set_xy(time, tpPlot)
+        tpNote.set_text("coin flip 42-54 · background only")
+    else
+        tpNote.set_text("")
+
+n = act.size()
+if n > 0 and not na(atrGap)
+    idx = pxs.sort_indices(order.ascending)
+    colLast = array.new_float()
+    colLen = array.new_int()
+    barMs = timeframe.in_seconds() * 1000
+    for k = 0 to n - 1
+        l = act.get(idx.get(k))
+        px = pxs.get(idx.get(k))
+        l.lb.set_text(l.base)
+        int col = 0
+        while col < colLast.size() and px - colLast.get(col) < atrGap
+            col += 1
+        tl = str.length(l.base)
+        if col == colLast.size()
+            colLast.push(px)
+            colLen.push(tl)
+        else
+            colLast.set(col, px)
+            colLen.set(col, math.max(colLen.get(col), tl))
+        // first column sits right of the newest candle; the others stack to the left of it (so nothing is cut off at the edge)
+        if col == 0
+            l.lb.set_style(label.style_label_left)
+            l.lb.set_xy(time, px)
+        else
+            int off = 1
+            if col > 1
+                for j = 1 to col - 1
+                    off += colLen.get(j) + 3
+            l.lb.set_style(label.style_label_right)
+            l.lb.set_xy(time - math.round(off * barMs * colBars / 18), px)
+
+// state for alerts and for reading the numbers back: +1 bullish, −1 bearish, 0 none (ORB until 10:30, IB after)
+float biasNow = inNY ? (iDrawn ? ibBias : oDrawn ? orbBias : 0) : na
+plot(biasNow, "Bias state (+1 bull / -1 bear)", color(na), display = display.data_window)
+plot(inNY ? orbBias : na, "ORB bias state", color(na), display = display.data_window)
+plot(inNY ? ibBias : na, "IB bias state", color(na), display = display.data_window)
+plot(inNY ? vwapFlag : na, "IB vs 6 PM VWAP (+1 above)", color(na), display = display.data_window)
+plot(inNY ? dayType : na, "Prior day (+1 inside, -1 outside)", color(na), display = display.data_window)

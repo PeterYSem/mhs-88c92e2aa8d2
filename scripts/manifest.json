@@ -1,0 +1,62 @@
+[
+ {
+  "name": "Zhuge Desk Indicators",
+  "url": "./Zhuge%20Desk%20Indicators.txt",
+  "language": "pine",
+  "enabled": true
+ },
+ {
+  "name": "Zhuge Desk Levels",
+  "url": "./Zhuge%20Desk%20Levels.txt",
+  "language": "pine",
+  "enabled": true
+ },
+ {
+  "name": "Zhuge Volume",
+  "url": "./Zhuge%20Volume.txt",
+  "language": "pine",
+  "enabled": true
+ },
+ {
+  "name": "Zhuge A+ Map",
+  "url": "./Zhuge%20A%2B%20Map.txt",
+  "language": "pine",
+  "enabled": false
+ },
+ {
+  "name": "Zhuge NY Opens",
+  "url": "./Zhuge%20NY%20Opens.txt",
+  "language": "pine",
+  "enabled": false
+ },
+ {
+  "name": "Zhuge ORB Odds",
+  "url": "./Zhuge%20ORB%20Odds.txt",
+  "language": "pine",
+  "enabled": false
+ },
+ {
+  "name": "Zhuge IB Odds",
+  "url": "./Zhuge%20IB%20Odds.txt",
+  "language": "pine",
+  "enabled": false
+ },
+ {
+  "name": "Zhuge NY Opens Odds",
+  "url": "./Zhuge%20NY%20Opens%20Odds.txt",
+  "language": "pine",
+  "enabled": false
+ },
+ {
+  "name": "Zhuge Bias",
+  "url": "./Zhuge%20Bias.txt",
+  "language": "pine",
+  "enabled": false
+ },
+ {
+  "name": "MD VP Vwap (rebuilt)",
+  "url": "./MD%20VP%20Vwap%20(rebuilt).txt",
+  "language": "pine",
+  "enabled": false
+ }
+]

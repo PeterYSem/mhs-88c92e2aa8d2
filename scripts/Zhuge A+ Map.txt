@@ -1,0 +1,833 @@
+//@version=6
+// ZHUGE A+ MAP  ·  NY session 9:30–16:00 ET  ·  use on 5m (1m / 15m also work)
+// Clean: no boxes, no tables. Each line has a SHORT tag; hover a tag for the full "what to do".
+// Every tag sits exactly at its own line's price. When two lines are close, the second tag sits beside the first
+// on the same row, so tags never overlap. Finished levels shrink to "✔".
+//
+// Numbers = Databento ES / NQ 1m, 2010 – Dec 2026, re-checked incl. 2025-26. Levels from wicks, everything else on CLOSES.
+//   15m ORB lean (9:45 close vs ORB mid) → that side breaks first 69 of 100
+//   10:30 IB lean (10:30 close vs IB mid) → first IB break 73-74 of 100
+//   A+ = both leans agree + 10:30 close in the outer 25% of the IB → IB breaks that way first 83 (ES) / 87 (NQ),
+//        day closes that way 77 / 81. After the A+ break: +0.25 IB range past the line 83 / 79, +0.5 → 63 / 56,
+//        +1.0 → 30 / 21. Only 37 / 32 of A+ breaks ever close back through the IB mid (the "dead" line).
+//        Closes back inside the IB itself are normal (~80%) — don't panic on those.
+//   Gaps: fill odds by size; after a 5m close at the gap mid 78 / 80; still open at 11:00 → only 27 / 24 fill later
+//   PDH / PDL: open in upper half of yesterday's range → PDH tagged 82 / 81; lower half → PDL tagged 79 / 78
+// Direction odds and measured runs, NOT a backtested strategy after costs.
+// ES / MES / SPY use the S&P numbers, NQ / MNQ / QQQ the Nasdaq numbers (auto).
+indicator("Zhuge A+ Map", overlay = true, max_lines_count = 500, max_labels_count = 500)
+
+// ───────── inputs ─────────
+grpS = "Show"
+showORB = input.bool(true, "15m ORB",                group = grpS)
+showIB  = input.bool(true, "IB + A+ play",           group = grpS)
+showTgt = input.bool(true, "A+ targets + dead line", group = grpS)
+showGap = input.bool(true, "Gap fill + gap mid",     group = grpS)
+showPD  = input.bool(true, "PDH / PDL",              group = grpS)
+showPM  = input.bool(true, "Premarket high / low (4:00–9:30 ET)", group = grpS)
+showAS  = input.bool(true, "Asia high / low (8:00–17:00 Tokyo)",  group = grpS)
+showFar = input.bool(false, "Premarket / Asia: also show the far side of the midline", group = grpS)
+focus   = input.bool(true, "Focus mode — fade finished levels", group = grpS)
+showDoneTags = input.bool(false, "Keep small ✔ tags on finished levels", group = grpS)
+showOdds = input.bool(true, "Live day odds (updates every 30 min)", group = grpS)
+showSig  = input.bool(true, "BUY / SELL / TAKE PROFIT / EXIT marks", group = grpS)
+showRT   = input.bool(true, "Retest guide after the first IB break (1st push → retest → prev high)", group = grpS)
+showBrk  = input.bool(true, "Break odds on IBH / IBL / PDH / PDL tags (updates every 30 min)", group = grpS)
+grpT = "Style"
+mkt     = input.string("Auto", "Numbers", options = ["Auto", "S&P (ES/SPY)", "Nasdaq (NQ/QQQ)"], group = grpT)
+minGap  = input.float(0.02, "Ignore gaps smaller than (%)", step = 0.01, group = grpT)
+spacing = input.float(0.45, "Tags closer than this (× ATR) move over a column", minval = 0, step = 0.05, group = grpT)
+colBars = input.int(18, "Tag spacing when side by side (18 = normal)", minval = 5, group = grpT)
+cUp     = input.color(#f0c94a, "Long color",      group = grpT)
+cDn     = input.color(#d2392b, "Short color",     group = grpT)
+cOrb    = input.color(#e8c25a, "ORB color",       group = grpT)
+cIb     = input.color(#e8c25a, "IB color",        group = grpT)
+cGap    = input.color(#c08457, "Gap color",       group = grpT)
+cPd     = input.color(#9a8f78, "PDH/PDL color",   group = grpT)
+cDead   = input.color(#ff9800, "Dead-line color", group = grpT)
+cPM     = input.color(#eadfbf, "Premarket color", group = grpT)
+cAS     = input.color(#eadfbf, "Asia color",      group = grpT)
+tSize   = input.string(size.small, "Tag size", options = [size.tiny, size.small, size.normal], group = grpT)
+
+// ───────── numbers ─────────
+symKey = str.upper(syminfo.ticker + "|" + syminfo.root)
+isNQ = mkt == "Nasdaq (NQ/QQQ)" or (mkt == "Auto" and (str.contains(symKey, "NQ") or str.contains(symKey, "QQQ")))
+ORB_LEAN = 69
+IB_LEAN  = isNQ ? 74 : 73
+AP_BRK   = isNQ ? 87 : 83
+AP_DAY   = isNQ ? 81 : 77
+T1P      = isNQ ? 79 : 83
+T2P      = isNQ ? 56 : 63
+T3P      = isNQ ? 21 : 30
+DEADP    = isNQ ? 32 : 37
+GAP_MID  = isNQ ? 80 : 78
+GAP_11   = isNQ ? 24 : 27
+PDH_T    = isNQ ? 81 : 82
+PDL_T    = isNQ ? 78 : 79
+// premarket / Asia: odds the level is hit during 9:30–16:00, by where the 9:30 open sits in that range
+PM_NEAR  = isNQ ? 85 : 84   // same-half side
+PM_FAR   = isNQ ? 58 : 54   // other side
+AS_NEAR  = isNQ ? 85 : 86
+AS_FAR   = isNQ ? 57 : 52
+AS_OUT   = isNQ ? 40 : 34   // opened outside the Asia range → odds of tagging the far side
+gapOdds(float pct) =>
+    a = math.abs(pct)
+    a < 0.15 ? (isNQ ? 90 : 88) : a < 0.3 ? (isNQ ? 77 : 67) : a < 0.75 ? (isNQ ? 54 : 48) : a < 1.5 ? (isNQ ? 33 : 25) : (isNQ ? 20 : 16)
+s(int x) => str.tostring(x) + "%"
+atrGap = ta.atr(14) * spacing
+// ───────── live day odds: how often days that looked like today (at this time) closed UP ─────────
+// Key: 30-min bucket (10:00 … 15:30 bar-close) × [above open, above VWAP, IB state none/high/low/both]. ES/NQ 2010–2026, 5m closes.
+var ODDS_P_ES = array.from(37, -1, -1, -1, 48, -1, -1, -1, 63, -1, -1, -1, 69, -1, -1, -1, 34, -1, -1, -1, 43, -1, -1, -1, 62, -1, -1, -1, 72, -1, -1, -1, 35, 31, 26, 67, 42, 33, 43, -1, 70, 47, 36, -1, 70, 80, 53, 50, 32, 32, 22, 16, 40, 34, 46, 0, 63, 71, 52, 100, 75, 81, 72, 72, 30, 39, 19, 29, 40, 38, 41, 25, 60, 67, 68, 100, 76, 83, 69, 72, 27, 39, 17, 31, 36, 40, 34, 50, 62, 62, 62, 100, 78, 86, 67, 73, 26, 35, 16, 30, 38, 29, 37, 45, 68, 64, 80, 62, 73, 87, 63, 77, 24, 30, 13, 27, 32, 39, 33, 47, 62, 63, 58, 62, 79, 89, 73, 81, 23, 32, 11, 24, 24, 49, 32, 55, 70, 69, 76, 56, 82, 89, 71, 81, 17, 36, 9, 23, 26, 44, 26, 43, 77, 72, 48, 53, 80, 91, 73, 81, 16, 30, 6, 18, 24, 39, 22, 50, 64, 69, 68, 54, 88, 94, 82, 82, 11, 24, 4, 12, 26, 35, 19, 36, 79, 78, 68, 71, 87, 95, 81, 88)
+var ODDS_N_ES = array.from(1652, 0, 0, 0, 392, 0, 0, 0, 263, 0, 0, 0, 1796, 0, 0, 0, 1608, 0, 0, 0, 395, 0, 0, 0, 276, 0, 0, 0, 1824, 0, 0, 0, 691, 16, 869, 3, 370, 21, 21, 0, 255, 15, 11, 0, 845, 969, 15, 2, 427, 47, 1059, 19, 286, 29, 91, 1, 194, 59, 25, 3, 537, 1265, 43, 18, 284, 77, 1122, 42, 220, 26, 147, 4, 154, 93, 38, 4, 374, 1399, 80, 39, 236, 95, 1101, 83, 174, 40, 205, 6, 120, 123, 37, 6, 279, 1425, 102, 71, 183, 98, 1125, 100, 154, 38, 221, 11, 97, 140, 25, 13, 230, 1450, 116, 102, 139, 90, 1081, 145, 135, 46, 258, 17, 73, 160, 43, 13, 199, 1448, 127, 129, 115, 94, 1082, 177, 110, 41, 276, 29, 63, 164, 33, 18, 175, 1444, 128, 154, 90, 113, 1038, 218, 89, 32, 289, 28, 47, 163, 27, 30, 140, 1443, 145, 211, 77, 99, 1012, 261, 79, 54, 286, 30, 42, 157, 25, 24, 101, 1440, 146, 270, 72, 103, 988, 299, 62, 37, 297, 36, 34, 167, 31, 28, 76, 1426, 142, 305)
+var ODDS_P_NQ = array.from(33, -1, -1, -1, 49, -1, -1, -1, 63, -1, -1, -1, 71, -1, -1, -1, 30, -1, -1, -1, 43, -1, -1, -1, 71, -1, -1, -1, 74, -1, -1, -1, 34, 42, 20, -1, 41, 36, 36, -1, 67, 47, 82, -1, 75, 82, 67, -1, 30, 32, 19, 15, 39, 64, 41, 0, 65, 72, 72, -1, 78, 82, 73, 89, 29, 41, 17, 7, 31, 48, 32, 0, 69, 68, 72, 50, 77, 84, 76, 72, 25, 34, 16, 15, 32, 49, 34, 29, 64, 73, 76, 80, 79, 86, 68, 81, 24, 39, 13, 17, 31, 36, 38, 12, 74, 67, 72, 100, 81, 88, 61, 80, 21, 33, 12, 15, 29, 36, 32, 44, 74, 70, 65, 88, 82, 90, 69, 79, 21, 34, 10, 16, 22, 56, 28, 53, 70, 72, 54, 67, 82, 91, 71, 84, 12, 33, 7, 17, 19, 40, 28, 42, 69, 79, 60, 57, 85, 92, 73, 82, 11, 28, 5, 14, 20, 45, 19, 32, 76, 73, 61, 67, 84, 95, 77, 85, 9, 20, 4, 8, 14, 21, 15, 43, 65, 82, 61, 59, 92, 97, 80, 92)
+
+// ───────── live break odds for IBH / IBL / PDH / PDL (how often a level still in play gets broken before 4pm) ─────────
+// Key: 30-min bucket × price vs VWAP × distance to the level (IB levels: in IB ranges, PD levels: in yesterday's ranges; <¼, ¼–½, ½–1, >1).
+// IB break = 5m close beyond; PDH/PDL = traded at/through. ES/NQ 2010–2026.
+var BRK_P_ES_IBH = array.from(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 61, 40, 21, 80, 63, 45, -1, -1, 54, 33, 14, 81, 60, 46, -1, -1, 38, 28, 11, 78, 59, 46, 20, -1, 49, 25, 9, 78, 54, 31, 0, -1, 37, 21, 7, 73, 51, 30, 17, -1, 29, 21, 4, 69, 44, 24, 33, -1, 22, 17, 4, 69, 39, 22, 5, -1, 25, 10, 3, 60, 34, 12, 6, -1, 15, 5, 1, 59, 20, 11, 6, -1, 7, 1, 0, 45, 15, 6, 2)
+var BRK_N_ES_IBH = array.from(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 85, 1088, 662, 522, 612, 112, 0, 0, 78, 878, 754, 322, 483, 150, 0, 0, 61, 701, 833, 256, 398, 167, 5, 0, 39, 592, 860, 224, 323, 212, 6, 0, 35, 524, 867, 177, 348, 189, 12, 0, 24, 454, 861, 176, 308, 218, 15, 0, 27, 399, 864, 170, 269, 234, 20, 0, 12, 346, 845, 151, 246, 234, 32, 0, 20, 275, 861, 135, 213, 233, 32, 0, 15, 267, 844, 113, 202, 218, 44)
+var BRK_P_ES_IBL = array.from(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 80, 57, 48, -1, -1, 55, 35, 18, 75, 58, 41, -1, -1, 50, 30, 16, 72, 56, 41, 0, -1, 51, 26, 12, 76, 57, 41, 100, -1, 40, 19, 10, 83, 49, 33, 0, -1, 17, 21, 7, 71, 51, 37, 33, -1, 27, 16, 5, 67, 40, 27, 40, -1, 29, 14, 4, 72, 37, 20, 33, -1, 29, 7, 2, 68, 29, 15, 25, -1, 31, 5, 1, 51, 19, 7, 11, -1, 8, 2, 0)
+var BRK_N_ES_IBL = array.from(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 350, 520, 119, 0, 0, 83, 1353, 761, 212, 379, 141, 0, 0, 62, 1061, 993, 167, 288, 150, 1, 0, 43, 889, 1093, 143, 267, 163, 2, 0, 35, 742, 1144, 110, 228, 176, 1, 0, 24, 670, 1185, 92, 195, 169, 6, 0, 26, 620, 1185, 76, 181, 171, 10, 0, 21, 514, 1236, 76, 169, 160, 9, 0, 14, 465, 1227, 69, 137, 165, 8, 0, 16, 408, 1249, 49, 161, 149, 19, 0, 13, 335, 1254)
+var BRK_P_ES_PDH = array.from(65, 43, 21, 6, 76, 53, 21, 9, 63, 38, 18, 4, 75, 42, 17, 6, 57, 36, 13, 3, 68, 42, 15, 4, 45, 26, 11, 2, 69, 35, 13, 4, 45, 24, 9, 1, 66, 34, 11, 2, 62, 28, 7, 1, 62, 29, 11, 3, 0, 28, 6, 1, 66, 23, 9, 1, 0, 21, 4, 1, 62, 19, 7, 1, 100, 19, 4, 1, 54, 14, 5, 1, 50, 8, 2, 1, 48, 12, 4, 0, 25, 5, 0, 0, 42, 10, 2, 1, 0, 0, 0, 0, 33, 6, 2, 1)
+var BRK_N_ES_PDH = array.from(49, 207, 507, 447, 229, 320, 458, 242, 19, 157, 453, 525, 208, 312, 412, 209, 14, 113, 407, 551, 187, 299, 437, 191, 11, 102, 384, 556, 193, 275, 407, 195, 11, 82, 350, 579, 177, 261, 422, 188, 8, 78, 335, 585, 174, 260, 404, 189, 5, 87, 324, 586, 154, 259, 388, 192, 4, 68, 299, 599, 166, 263, 381, 183, 2, 64, 299, 581, 149, 256, 377, 191, 2, 52, 282, 593, 147, 262, 363, 181, 4, 37, 258, 608, 137, 268, 361, 176, 4, 40, 245, 616, 129, 244, 366, 171)
+var BRK_P_ES_PDL = array.from(78, 48, 25, 11, 73, 44, 19, 7, 70, 45, 22, 9, 53, 45, 17, 5, 76, 42, 17, 7, 20, 39, 14, 4, 75, 40, 16, 9, 75, 37, 12, 2, 76, 38, 15, 6, 25, 23, 11, 2, 65, 35, 13, 4, 33, 27, 8, 2, 73, 30, 14, 3, 33, 23, 7, 2, 65, 31, 12, 4, 0, 15, 6, 1, 59, 27, 10, 3, 50, 15, 5, 1, 48, 24, 8, 3, 0, 5, 2, 1, 51, 18, 6, 1, -1, 8, 2, 0, 34, 9, 4, 1, 0, 3, 0, 0)
+var BRK_N_ES_PDL = array.from(159, 286, 573, 298, 30, 170, 623, 817, 125, 255, 522, 250, 15, 114, 622, 893, 107, 245, 489, 249, 5, 109, 585, 900, 96, 227, 442, 249, 4, 95, 567, 941, 70, 235, 432, 222, 4, 83, 524, 989, 74, 229, 425, 212, 3, 67, 503, 1004, 59, 211, 412, 205, 3, 65, 502, 1022, 69, 182, 405, 192, 3, 62, 512, 1025, 61, 183, 404, 197, 4, 48, 481, 1036, 66, 173, 358, 205, 1, 39, 455, 1073, 57, 168, 336, 195, 0, 36, 448, 1092, 53, 159, 346, 192, 1, 34, 411, 1093)
+var BRK_P_NQ_IBH = array.from(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 53, 35, 16, 80, 62, 41, -1, -1, 41, 27, 12, 83, 57, 36, -1, -1, 44, 24, 9, 78, 49, 33, 0, -1, 38, 20, 8, 72, 48, 24, 25, -1, 36, 17, 6, 71, 41, 24, 30, -1, 26, 14, 4, 65, 40, 20, 18, -1, 24, 11, 3, 58, 36, 19, 0, -1, 16, 8, 2, 52, 29, 12, 5, -1, 6, 4, 1, 50, 17, 9, 3, -1, 0, 2, 1, 41, 11, 3, 3)
+var BRK_N_NQ_IBH = array.from(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 102, 1148, 619, 534, 571, 121, 0, 0, 80, 891, 733, 352, 508, 134, 0, 0, 59, 735, 795, 278, 417, 171, 2, 0, 48, 648, 822, 236, 366, 185, 4, 0, 39, 615, 812, 210, 323, 200, 10, 0, 31, 548, 820, 171, 325, 206, 11, 0, 21, 471, 842, 158, 315, 211, 17, 0, 19, 406, 846, 160, 273, 223, 20, 0, 16, 353, 851, 166, 248, 205, 30, 0, 14, 324, 857, 126, 235, 216, 29)
+var BRK_P_NQ_IBL = array.from(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 75, 52, 44, -1, -1, 34, 28, 17, 69, 51, 45, -1, -1, 45, 22, 14, 72, 43, 36, -1, -1, 29, 23, 10, 69, 47, 29, -1, -1, 24, 17, 9, 64, 44, 26, -1, -1, 36, 16, 7, 62, 39, 31, 50, -1, 28, 12, 4, 57, 36, 22, 0, -1, 33, 10, 3, 67, 30, 16, 0, -1, 16, 4, 2, 60, 24, 11, 0, -1, 12, 4, 0, 39, 14, 4, 0, -1, 0, 0, 0)
+var BRK_N_NQ_IBL = array.from(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 356, 595, 126, 0, 0, 94, 1337, 733, 220, 388, 132, 0, 0, 67, 1134, 961, 174, 313, 140, 0, 0, 55, 986, 1063, 139, 300, 181, 0, 0, 55, 820, 1124, 120, 292, 164, 0, 0, 45, 759, 1158, 112, 257, 175, 4, 0, 32, 724, 1140, 89, 250, 181, 1, 0, 36, 634, 1173, 87, 202, 176, 6, 0, 38, 578, 1188, 67, 178, 176, 5, 0, 24, 520, 1233, 72, 173, 163, 7, 0, 24, 475, 1223)
+var BRK_P_NQ_PDH = array.from(61, 40, 16, 5, 74, 45, 20, 8, 39, 37, 11, 2, 69, 43, 14, 6, 67, 26, 11, 2, 68, 36, 10, 4, 43, 19, 7, 1, 56, 33, 11, 2, 60, 23, 5, 1, 56, 25, 7, 3, 75, 23, 6, 1, 52, 19, 6, 3, 29, 22, 5, 1, 56, 16, 6, 1, 40, 13, 4, 0, 51, 15, 5, 1, 33, 10, 3, 0, 43, 11, 4, 1, 0, 6, 2, 0, 31, 8, 2, 1, -1, 4, 0, 0, 21, 7, 1, 0, 0, 2, 1, 0, 15, 2, 1, 0)
+var BRK_N_NQ_PDH = array.from(46, 207, 471, 499, 233, 299, 450, 190, 18, 147, 436, 534, 208, 284, 422, 186, 9, 127, 420, 570, 213, 245, 400, 160, 7, 99, 342, 596, 185, 267, 399, 169, 5, 87, 311, 592, 187, 256, 401, 178, 4, 84, 305, 596, 169, 262, 376, 187, 7, 86, 320, 591, 152, 262, 362, 184, 5, 67, 309, 589, 159, 250, 369, 185, 3, 69, 296, 604, 148, 233, 380, 164, 3, 54, 290, 590, 146, 230, 354, 188, 0, 52, 285, 598, 126, 234, 353, 177, 3, 43, 271, 606, 145, 224, 339, 175)
+var BRK_P_NQ_PDL = array.from(72, 47, 24, 12, 65, 39, 20, 8, 71, 46, 18, 9, 71, 32, 15, 6, 67, 39, 18, 7, 67, 26, 10, 5, 66, 41, 16, 7, 33, 21, 9, 3, 66, 32, 15, 5, 33, 22, 6, 3, 59, 34, 13, 3, 33, 22, 5, 3, 67, 26, 13, 4, 0, 17, 6, 2, 60, 28, 11, 3, 67, 10, 4, 1, 49, 23, 9, 4, 100, 8, 4, 1, 48, 19, 8, 1, 0, 5, 2, 0, 44, 11, 4, 2, 0, 4, 1, 0, 35, 5, 1, 0, -1, 0, 1, 0)
+var BRK_N_NQ_PDL = array.from(152, 257, 597, 240, 26, 166, 627, 859, 129, 269, 489, 255, 7, 107, 620, 881, 106, 241, 497, 246, 6, 91, 553, 905, 89, 196, 470, 198, 3, 84, 555, 977, 80, 189, 423, 203, 3, 76, 535, 1007, 71, 184, 429, 221, 3, 68, 506, 995, 64, 196, 407, 195, 2, 58, 486, 1043, 58, 190, 403, 192, 3, 58, 479, 1040, 57, 166, 401, 195, 1, 64, 456, 1047, 56, 188, 370, 199, 1, 42, 448, 1049, 68, 169, 349, 176, 1, 47, 410, 1098, 62, 171, 342, 189, 0, 30, 392, 1096)
+
+
+// after one IB side has closed through: how often the OTHER side also closes through before 4pm
+// key: bucket × (VWAP on the other side's side?) × distance to the other side in IB ranges (<½, ½–1, 1–1½, >1½)
+var DBL_P_ES = array.from(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 36, 19, 16, 74, 64, -1, -1, -1, 31, 16, 11, 72, 48, -1, -1, -1, 27, 13, 8, 69, 46, 20, 0, -1, 21, 11, 6, 62, 38, 29, 0, -1, 21, 9, 4, 59, 33, 18, 0, -1, 19, 6, 3, 57, 30, 39, 0, -1, 15, 5, 2, 53, 26, 12, 50, -1, 9, 4, 1, 48, 16, 14, 0, -1, 6, 1, 0, 40, 13, 12, 0, -1, 2, 1, 0, 28, 7, 6, 0)
+var DBL_N_ES = array.from(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 479, 1222, 166, 31, 39, 0, 0, 0, 652, 1333, 394, 114, 126, 0, 0, 0, 671, 1364, 551, 186, 206, 5, 1, 0, 602, 1293, 706, 234, 287, 7, 1, 0, 595, 1251, 794, 269, 294, 11, 2, 0, 580, 1188, 856, 286, 326, 18, 3, 0, 501, 1177, 920, 289, 349, 26, 4, 0, 475, 1041, 1027, 308, 362, 36, 5, 0, 423, 1006, 1101, 294, 359, 34, 6, 0, 391, 948, 1145, 310, 338, 51, 12)
+var DBL_P_NQ = array.from(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 26, 17, 11, 72, 45, -1, -1, -1, 23, 15, 9, 66, 41, -1, -1, -1, 24, 11, 7, 58, 38, 0, -1, -1, 18, 11, 5, 59, 28, 25, -1, -1, 16, 8, 4, 58, 27, 33, 0, 0, 14, 6, 2, 49, 26, 29, 0, -1, 8, 4, 2, 48, 23, 0, 0, -1, 6, 3, 1, 42, 13, 5, 0, -1, 3, 1, 0, 37, 11, 4, 0, -1, 1, 1, 0, 25, 4, 3, 0)
+var DBL_N_NQ = array.from(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 470, 1195, 139, 36, 38, 0, 0, 0, 664, 1358, 328, 108, 110, 0, 0, 0, 703, 1359, 494, 163, 193, 2, 0, 0, 646, 1356, 588, 222, 258, 4, 0, 0, 665, 1290, 678, 236, 278, 9, 1, 1, 661, 1211, 748, 258, 314, 14, 1, 0, 584, 1185, 828, 289, 335, 14, 4, 0, 552, 1109, 923, 290, 340, 22, 4, 0, 497, 1118, 964, 283, 339, 28, 7, 0, 479, 1058, 1022, 287, 340, 31, 5)
+
+// prior-day levels (ES/NQ 2010–2026, RTH, touches). INSIDE: by open position in yesterday's range, 5 bins bottom→top
+var IN_H_ES = array.from(15, 26, 42, 59, 88)
+var IN_L_ES = array.from(89, 63, 38, 25, 19)
+var IN_H_NQ = array.from(12, 27, 37, 62, 83)
+var IN_L_NQ = array.from(88, 59, 42, 27, 20)
+// OUTSIDE: by gap size in yesterday's ranges (<0.1, 0.1–0.25, 0.25–0.5, >0.5): retest nearest level / reach far side / day closes outside
+var OUT_RT_UP_ES = array.from(95, 74, 56, 33)
+var OUT_FAR_UP_ES = array.from(14, 13, 14, 8)
+var OUT_HLD_UP_ES = array.from(55, 68, 71, 85)
+var OUT_RT_DN_ES = array.from(97, 83, 65, 37)
+var OUT_FAR_DN_ES = array.from(15, 13, 11, 5)
+var OUT_HLD_DN_ES = array.from(49, 50, 57, 80)
+var OUT_RT_UP_NQ = array.from(96, 76, 57, 36)
+var OUT_FAR_UP_NQ = array.from(15, 14, 12, 10)
+var OUT_HLD_UP_NQ = array.from(54, 65, 71, 84)
+var OUT_RT_DN_NQ = array.from(93, 83, 74, 36)
+var OUT_FAR_DN_NQ = array.from(12, 12, 9, 7)
+var OUT_HLD_DN_NQ = array.from(46, 58, 49, 79)
+
+// live gap fill: 30-min bucket from 9:30 (13) × gap size (<0.15, 0.15–0.3, 0.3–0.75, 0.75–1.5, >1.5 %) × share of the gap still left (<½, ½–1, >1). ES/NQ 2010–2026
+var GAPL_P_ES = array.from(96, 86, 64, 86, 70, 47, 87, 53, 32, 77, 31, 14, 100, 18, 8, 81, 84, 47, 85, 62, 34, 81, 50, 22, 74, 27, 11, 60, 21, 4, 71, 85, 37, 78, 65, 26, 78, 44, 16, 68, 24, 9, 55, 16, 3, 78, 68, 31, 74, 59, 21, 74, 37, 13, 66, 22, 7, 57, 11, 0, 100, 66, 22, 80, 54, 16, 70, 35, 11, 54, 22, 6, 41, 8, 0, 100, 54, 20, 82, 54, 13, 64, 31, 9, 46, 22, 5, 22, 10, 0, 67, 41, 19, 73, 50, 11, 61, 29, 8, 45, 19, 4, 32, 6, 0, 0, 43, 17, 67, 50, 10, 56, 28, 7, 42, 17, 4, 11, 8, 0, 100, 69, 12, 72, 44, 8, 53, 24, 6, 37, 14, 3, 18, 3, 1, 40, 57, 8, 63, 39, 5, 51, 20, 4, 37, 10, 2, 15, 1, 1, 0, 24, 7, 36, 24, 3, 53, 13, 2, 33, 6, 1, 1, 5, 0, 100, 54, 2, 35, 19, 2, 38, 8, 1, 26, 3, 0, 5, 5, 0, 100, 38, 0, 27, 5, 1, 18, 2, 0, 13, 0, 0, 6, 0, 0)
+var GAPL_N_ES = array.from(90, 207, 412, 312, 559, 648, 317, 918, 958, 39, 358, 369, 5, 108, 82, 20, 57, 234, 150, 271, 470, 267, 596, 790, 76, 257, 324, 12, 76, 74, 9, 28, 187, 96, 198, 426, 215, 442, 724, 67, 217, 315, 23, 74, 71, 8, 28, 169, 74, 137, 382, 160, 343, 673, 60, 203, 295, 24, 63, 66, 7, 22, 149, 49, 114, 360, 129, 292, 653, 61, 173, 296, 22, 57, 62, 4, 14, 142, 35, 87, 346, 113, 261, 642, 63, 168, 296, 18, 57, 69, 3, 11, 137, 25, 82, 341, 96, 256, 623, 64, 153, 287, 18, 58, 67, 1, 7, 136, 21, 68, 339, 91, 250, 618, 72, 143, 286, 18, 53, 71, 2, 13, 131, 19, 66, 332, 107, 239, 598, 68, 141, 285, 12, 48, 72, 4, 9, 124, 23, 62, 322, 114, 220, 586, 74, 139, 280, 15, 42, 74, 2, 9, 119, 15, 51, 305, 97, 197, 584, 72, 130, 271, 16, 42, 72, 5, 10, 118, 17, 49, 300, 102, 175, 574, 66, 130, 272, 18, 39, 76, 2, 4, 112, 21, 62, 300, 99, 194, 566, 57, 133, 276, 22, 44, 78)
+var GAPL_P_NQ = array.from(87, 90, 60, 96, 81, 51, 84, 57, 33, 79, 40, 18, 76, 21, 13, 100, 61, 42, 90, 80, 33, 78, 53, 22, 66, 35, 14, 57, 22, 9, 92, 65, 33, 89, 68, 27, 79, 42, 17, 65, 32, 9, 46, 22, 6, 100, 76, 27, 90, 65, 20, 73, 37, 13, 69, 25, 8, 45, 15, 6, 86, 75, 22, 70, 66, 17, 62, 35, 10, 66, 22, 6, 40, 14, 4, 100, 100, 19, 78, 69, 14, 58, 31, 8, 60, 19, 5, 32, 14, 4, -1, 100, 19, 68, 63, 13, 60, 27, 6, 54, 15, 5, 37, 10, 4, -1, 100, 17, 89, 47, 10, 53, 23, 5, 54, 10, 4, 36, 12, 3, 100, 100, 14, 76, 38, 8, 52, 24, 3, 41, 8, 3, 19, 12, 2, -1, 100, 11, 71, 39, 4, 46, 19, 2, 28, 9, 1, 24, 10, 1, -1, 20, 7, 69, 17, 2, 33, 12, 1, 18, 7, 0, 24, 8, 1, 50, 86, 3, 21, 10, 1, 30, 7, 1, 14, 3, 0, 24, 5, 0, -1, 25, 1, 14, 4, 0, 16, 2, 0, 10, 1, 0, 12, 0, 0)
+var GAPL_N_NQ = array.from(48, 109, 282, 191, 331, 449, 420, 905, 964, 123, 463, 472, 15, 200, 148, 8, 21, 161, 66, 107, 284, 241, 472, 774, 122, 326, 420, 30, 151, 140, 7, 14, 133, 34, 64, 246, 174, 353, 688, 122, 260, 390, 46, 119, 133, 4, 9, 122, 20, 49, 218, 116, 280, 655, 99, 221, 381, 43, 104, 130, 6, 8, 111, 15, 39, 210, 102, 229, 626, 89, 186, 373, 35, 97, 133, 1, 4, 106, 9, 25, 201, 92, 205, 608, 76, 172, 361, 31, 90, 133, 0, 1, 105, 8, 25, 196, 74, 178, 597, 71, 166, 350, 29, 92, 133, 0, 3, 105, 13, 29, 190, 76, 166, 587, 75, 164, 348, 27, 80, 142, 1, 3, 101, 11, 19, 182, 59, 160, 584, 68, 150, 347, 24, 74, 136, 0, 2, 97, 13, 24, 173, 56, 149, 576, 57, 153, 340, 30, 71, 137, 0, 2, 93, 10, 21, 165, 60, 138, 566, 61, 150, 336, 29, 67, 142, 2, 5, 89, 6, 15, 170, 54, 131, 553, 55, 150, 336, 27, 61, 144, 0, 5, 87, 9, 20, 167, 64, 137, 558, 51, 146, 342, 26, 62, 143)
+
+gapLive(int b, float pct, float left) =>
+    a = math.abs(pct)
+    sb = a < 0.15 ? 0 : a < 0.3 ? 1 : a < 0.75 ? 2 : a < 1.5 ? 3 : 4
+    r = left < 0.5 ? 0 : left < 1.0 ? 1 : 2
+    k = b * 15 + sb * 3 + r
+    pp = isNQ ? GAPL_P_NQ.get(k) : GAPL_P_ES.get(k)
+    nn = isNQ ? GAPL_N_NQ.get(k) : GAPL_N_ES.get(k)
+    nn >= 30 and pp >= 0 ? pp : -1
+
+dblOdds(int b, bool withV, float dist) =>
+    d = dist < 0.5 ? 0 : dist < 1.0 ? 1 : dist < 1.5 ? 2 : 3
+    k = b * 8 + (withV ? 4 : 0) + d
+    pp = isNQ ? DBL_P_NQ.get(k) : DBL_P_ES.get(k)
+    nn = isNQ ? DBL_N_NQ.get(k) : DBL_N_ES.get(k)
+    nn >= 30 and pp >= 0 ? pp : -1
+
+
+// after one side of the premarket / Asia range has traded: how often the OTHER side also trades before 4pm
+// key: 30-min bucket from 9:30 (13) × (VWAP on the other side's side?) × distance to the other side in range units (<½, ½–1, 1–1½, >1½)
+var PMD_P_ES = array.from(100, 47, 32, 23, 79, 50, 37, 43, 73, 41, 26, 16, 75, 48, 34, 24, 86, 36, 21, 13, 73, 44, 24, 17, 67, 31, 18, 10, 68, 39, 23, 23, -1, 27, 14, 8, 67, 36, 23, 15, 100, 22, 12, 6, 62, 34, 23, 15, 67, 20, 9, 5, 60, 32, 18, 12, 50, 16, 9, 3, 60, 26, 17, 11, 25, 14, 7, 3, 56, 23, 14, 8, 0, 9, 4, 1, 48, 21, 11, 4, 33, 6, 2, 1, 43, 15, 7, 3, 0, 3, 1, 0, 34, 9, 4, 1, 0, 0, 0, 0, 19, 2, 1, 0)
+var PMD_N_ES = array.from(1, 1513, 2279, 536, 536, 1662, 381, 4, 9, 1198, 1961, 917, 710, 1474, 430, 29, 5, 888, 1703, 1047, 633, 1236, 442, 58, 3, 702, 1424, 1109, 544, 1076, 407, 74, 0, 588, 1244, 1166, 488, 938, 353, 83, 2, 512, 1120, 1173, 453, 869, 368, 80, 2, 475, 1049, 1187, 399, 809, 352, 82, 2, 442, 994, 1184, 396, 787, 346, 88, 3, 452, 899, 1209, 359, 739, 320, 95, 1, 418, 884, 1259, 362, 712, 343, 112, 4, 361, 814, 1265, 345, 679, 298, 119, 2, 337, 767, 1290, 332, 628, 299, 118, 3, 332, 813, 1334, 359, 684, 365, 155)
+var PMD_P_NQ = array.from(100, 51, 36, 23, 82, 56, 37, 35, 60, 41, 28, 17, 75, 49, 36, 24, 33, 33, 21, 13, 72, 45, 28, 23, 0, 25, 15, 9, 73, 41, 25, 24, 33, 22, 12, 7, 69, 37, 23, 12, 0, 20, 11, 5, 63, 31, 23, 13, 0, 18, 10, 4, 60, 28, 19, 13, 0, 15, 6, 3, 57, 28, 15, 12, 0, 11, 5, 2, 53, 24, 12, 8, 0, 7, 3, 1, 47, 19, 12, 5, 0, 5, 2, 1, 40, 13, 6, 3, 0, 1, 0, 0, 28, 9, 5, 1, 0, 0, 0, 0, 16, 2, 0, 0)
+var PMD_N_NQ = array.from(7, 1516, 2459, 903, 766, 1797, 468, 31, 4, 939, 1729, 1174, 784, 1351, 446, 81, 2, 688, 1360, 1268, 616, 1102, 421, 115, 2, 558, 1121, 1279, 484, 888, 391, 123, 3, 476, 965, 1297, 422, 759, 335, 128, 2, 381, 824, 1288, 370, 702, 344, 156, 2, 364, 786, 1287, 310, 644, 336, 140, 2, 338, 766, 1268, 299, 617, 322, 148, 1, 335, 708, 1272, 275, 554, 301, 162, 2, 335, 663, 1290, 263, 568, 314, 160, 1, 280, 606, 1303, 253, 519, 286, 178, 2, 248, 573, 1322, 233, 505, 298, 173, 2, 242, 591, 1358, 274, 517, 287, 201)
+var ASD_P_ES = array.from(100, 49, 33, 19, 84, 55, 39, 23, 100, 42, 27, 14, 78, 52, 35, 19, 100, 33, 22, 11, 74, 47, 29, 16, -1, 29, 18, 8, 70, 41, 24, 14, 0, 30, 14, 6, 64, 38, 25, 14, 0, 25, 11, 5, 64, 38, 19, 11, -1, 17, 10, 4, 63, 34, 17, 10, 0, 16, 9, 3, 62, 31, 16, 8, 0, 12, 8, 2, 60, 26, 15, 6, 100, 9, 6, 1, 51, 20, 11, 5, 0, 7, 3, 1, 43, 16, 7, 2, 0, 2, 2, 0, 33, 12, 4, 1, 0, 0, 0, 0, 19, 3, 1, 0)
+var ASD_N_ES = array.from(2, 889, 1842, 1491, 462, 1544, 1208, 719, 2, 679, 1392, 1535, 600, 1345, 837, 503, 1, 518, 1160, 1539, 540, 1041, 746, 454, 0, 431, 979, 1495, 441, 898, 619, 412, 1, 336, 846, 1482, 373, 801, 583, 382, 1, 309, 751, 1466, 338, 766, 533, 364, 0, 300, 698, 1463, 316, 742, 488, 355, 1, 270, 677, 1460, 306, 696, 490, 342, 1, 265, 648, 1454, 294, 649, 440, 315, 1, 235, 644, 1477, 295, 634, 440, 311, 3, 214, 575, 1459, 283, 587, 434, 307, 1, 196, 520, 1480, 292, 571, 397, 352, 1, 214, 551, 1538, 305, 596, 451, 415)
+var ASD_P_NQ = array.from(33, 51, 35, 22, 82, 59, 41, 30, 60, 45, 27, 15, 78, 55, 35, 24, 50, 36, 22, 10, 78, 46, 31, 23, 0, 25, 18, 6, 73, 44, 29, 16, 50, 24, 15, 5, 68, 41, 22, 12, -1, 24, 12, 4, 67, 36, 19, 11, 17, 18, 11, 3, 67, 31, 15, 11, 20, 16, 9, 2, 61, 28, 14, 9, 17, 14, 7, 2, 56, 24, 13, 5, 0, 10, 4, 1, 47, 21, 7, 3, 0, 6, 3, 1, 43, 14, 5, 2, 0, 3, 1, 0, 36, 11, 3, 1, 0, 0, 0, 0, 23, 2, 1, 0)
+var ASD_N_NQ = array.from(2, 854, 1850, 1702, 624, 1599, 1182, 716, 3, 583, 1254, 1630, 617, 1244, 792, 495, 2, 423, 996, 1592, 496, 962, 692, 441, 2, 340, 813, 1562, 414, 800, 583, 405, 2, 302, 684, 1511, 324, 680, 483, 376, 0, 257, 606, 1483, 284, 631, 446, 356, 4, 228, 541, 1475, 263, 581, 394, 344, 3, 226, 538, 1496, 248, 550, 411, 332, 2, 206, 497, 1468, 231, 511, 389, 335, 1, 185, 478, 1481, 234, 504, 382, 319, 1, 169, 465, 1453, 215, 469, 346, 332, 1, 163, 431, 1478, 208, 440, 353, 349, 1, 166, 446, 1491, 224, 472, 381, 378)
+
+rngDbl(bool isAs, int b, bool withV, float dist) =>
+    d = dist < 0.5 ? 0 : dist < 1.0 ? 1 : dist < 1.5 ? 2 : 3
+    k = b * 8 + (withV ? 4 : 0) + d
+    int pp = -1
+    int nn = 0
+    if isAs
+        pp := isNQ ? ASD_P_NQ.get(k) : ASD_P_ES.get(k)
+        nn := isNQ ? ASD_N_NQ.get(k) : ASD_N_ES.get(k)
+    else
+        pp := isNQ ? PMD_P_NQ.get(k) : PMD_P_ES.get(k)
+        nn := isNQ ? PMD_N_NQ.get(k) : PMD_N_ES.get(k)
+    nn >= 30 and pp >= 0 ? pp : -1
+
+brkOdds(string kind, int b, bool av, float dist) =>
+    d = dist < 0.25 ? 0 : dist < 0.5 ? 1 : dist < 1.0 ? 2 : 3
+    k = b * 8 + (av ? 4 : 0) + d
+    int pp = -1
+    int nn = 0
+    if kind == "IBH"
+        pp := isNQ ? BRK_P_NQ_IBH.get(k) : BRK_P_ES_IBH.get(k)
+        nn := isNQ ? BRK_N_NQ_IBH.get(k) : BRK_N_ES_IBH.get(k)
+    else if kind == "IBL"
+        pp := isNQ ? BRK_P_NQ_IBL.get(k) : BRK_P_ES_IBL.get(k)
+        nn := isNQ ? BRK_N_NQ_IBL.get(k) : BRK_N_ES_IBL.get(k)
+    else if kind == "PDH"
+        pp := isNQ ? BRK_P_NQ_PDH.get(k) : BRK_P_ES_PDH.get(k)
+        nn := isNQ ? BRK_N_NQ_PDH.get(k) : BRK_N_ES_PDH.get(k)
+    else
+        pp := isNQ ? BRK_P_NQ_PDL.get(k) : BRK_P_ES_PDL.get(k)
+        nn := isNQ ? BRK_N_NQ_PDL.get(k) : BRK_N_ES_PDL.get(k)
+    nn >= 30 and pp >= 0 ? pp : -1
+var ODDS_N_NQ = array.from(1597, 0, 0, 0, 364, 0, 0, 0, 306, 0, 0, 0, 1836, 0, 0, 0, 1586, 0, 0, 0, 393, 0, 0, 0, 283, 0, 0, 0, 1841, 0, 0, 0, 754, 19, 809, 0, 354, 11, 28, 0, 295, 17, 17, 0, 824, 963, 12, 0, 454, 40, 1030, 13, 294, 22, 82, 1, 195, 54, 25, 0, 571, 1268, 45, 9, 339, 56, 1080, 28, 227, 42, 131, 1, 153, 84, 29, 2, 417, 1409, 80, 25, 259, 91, 1088, 47, 223, 35, 165, 7, 132, 132, 37, 5, 312, 1431, 92, 47, 244, 87, 1080, 72, 188, 36, 186, 8, 106, 139, 39, 5, 256, 1478, 109, 70, 212, 73, 1075, 106, 154, 53, 220, 9, 82, 175, 31, 8, 226, 1466, 111, 102, 155, 114, 1065, 133, 142, 39, 241, 19, 74, 173, 37, 12, 209, 1455, 111, 124, 124, 109, 1054, 175, 124, 43, 234, 19, 58, 170, 35, 23, 185, 1459, 132, 159, 113, 100, 1034, 204, 109, 47, 227, 22, 41, 167, 28, 33, 155, 1468, 161, 194, 90, 100, 1025, 232, 103, 47, 243, 28, 46, 171, 28, 46, 119, 1458, 146, 221)
+
+
+// ───────── level object: a line with its short tag riding the right end ─────────
+type Lvl
+    line  ln
+    label lb
+    float px
+    color c
+    bool  alive = true
+    string base = ""
+    bool  hid = false
+
+var array<Lvl> today = array.new<Lvl>()
+var int sessEnd = na   // 16:00 ET of the current NY session: known levels are drawn flat from where they start to here
+
+newLvl(int t0, float px, color c, string st, string txt, string tip) =>
+    l = Lvl.new(line.new(t0, px, sessEnd, px, xloc.bar_time, extend.none, c, st, 1),
+                label.new(time, px, txt, xloc.bar_time, yloc.price, color(na), label.style_label_left, c, tSize, text.align_left, tip), px, c)
+    l.base := txt
+    today.push(l)
+    l
+
+method roll(Lvl this) =>
+    if not na(this) and this.alive
+        // line stays drawn to the session end (set once in newLvl); only the tag rides the latest bar
+        this.lb.set_x(time)
+
+method tag(Lvl this, string txt, string tip) =>
+    if not na(this) and this.alive
+        this.base := txt
+        this.lb.set_text(txt)
+        this.lb.set_tooltip(tip)
+
+method done(Lvl this, string txt) =>
+    if not na(this) and this.alive
+        this.alive := false
+        this.lb.set_text(txt)
+        if focus
+            this.ln.set_color(color.new(this.c, 75))
+            this.lb.set_textcolor(color.new(this.c, 55))
+            this.lb.set_size(size.tiny)
+            if not showDoneTags and not str.contains(txt, "FAILED") and not str.contains(txt, "failed") and not str.contains(txt, "cancelled")
+                this.lb.set_text("")
+
+// remove a level from the chart for the rest of the day (ORB once the IB is set)
+method kill(Lvl this) =>
+    if not na(this) and this.alive
+        this.alive := false
+        this.lb.set_text("")
+        this.ln.set_color(color.new(this.c, 100))
+
+// show / hide a level without killing it (used for the far side of the premarket / Asia midline)
+method vis(Lvl this, bool v) =>
+    if not na(this) and this.alive
+        if v and this.hid
+            this.hid := false
+            this.ln.set_color(this.c)
+            this.lb.set_text(this.base)
+        else if not v and not this.hid
+            this.hid := true
+            this.ln.set_color(color.new(this.c, 100))
+            this.lb.set_text("")
+
+// only the level on price's side of the midline is shown; the far one appears after a bar closes across the mid
+midVis(Lvl hiL, Lvl loL, Lvl mL) =>
+    if not na(mL) and not na(hiL) and not na(loL)
+        up = close >= mL.px
+        hiL.vis(showFar or up)
+        loL.vis(showFar or not up)
+        bool hOn = hiL.alive and not hiL.hid
+        bool lOn = loL.alive and not loL.hid
+        bool mOn = hOn or lOn
+        mL.vis(mOn)
+        if not hiL.alive and not loL.alive
+            mL.done("")
+
+// ───────── session clock (New York) ─────────
+TZ      = "America/New_York"
+inNY    = not na(time(timeframe.period, "0930-1600:23456", TZ))
+inORB   = not na(time(timeframe.period, "0930-0945:23456", TZ))
+inIB    = not na(time(timeframe.period, "0930-1030:23456", TZ))
+after11 = not na(time(timeframe.period, "1100-1600:23456", TZ))
+inPM    = not na(time(timeframe.period, "0400-0930:23456", TZ))
+inAS    = not na(time(timeframe.period, "0800-1700:1234567", "Asia/Tokyo"))
+newDay  = inNY and (not inNY[1] or dayofmonth(time, TZ) != dayofmonth(time[1], TZ))
+
+// ───────── state ─────────
+var float curH = na
+var float curL = na
+var float lastC = na
+var float pdH = na
+var float pdL = na
+var float pdC = na
+var float oH = na
+var float oL = na
+var float oC = na
+var bool oDone = false
+var int oLean = 0
+var float iH = na
+var float iL = na
+var float iC = na
+var bool iDone = false
+var int iLean = 0
+var int sessT = na
+// once one side of a range has traded, the other side's tag shows the live double-break odds
+dblTag(Lvl hiL, Lvl loL, bool isAs, int b, float vw, string nH, string nL, string what) =>
+    if not na(hiL) and not na(loL)
+        R = hiL.px - loL.px
+        if R > 0 and not hiL.alive and loL.alive and not loL.hid
+            o = rngDbl(isAs, b, close < vw, math.max(close - loL.px, 0) / R)
+            if o >= 0
+                loL.lb.set_text(nL + " · double break " + s(o))
+                loL.lb.set_tooltip("The " + what + " high already traded. Days like this (time, distance, VWAP side) also traded the " + what + " low before 4pm " + s(o) + " of the time.")
+        if R > 0 and not loL.alive and hiL.alive and not hiL.hid
+            o = rngDbl(isAs, b, close > vw, math.max(hiL.px - close, 0) / R)
+            if o >= 0
+                hiL.lb.set_text(nH + " · double break " + s(o))
+                hiL.lb.set_tooltip("The " + what + " low already traded. Days like this (time, distance, VWAP side) also traded the " + what + " high before 4pm " + s(o) + " of the time.")
+
+var Lvl lOH = na
+var Lvl lOL = na
+var Lvl lIH = na
+var Lvl lIL = na
+var Lvl lPH = na
+var Lvl lPL = na
+var Lvl lGF = na
+var Lvl lGM = na
+var Lvl lT1 = na
+var Lvl lT2 = na
+var Lvl lT3 = na
+var Lvl lDead = na
+var float pmH = na
+var float pmL = na
+var int pmT = na
+var float asH = na
+var float asL = na
+var int asT = na
+var float asHc = na
+var float asLc = na
+var int asTc = na
+var Lvl lPMH = na
+var Lvl lPML = na
+var Lvl lASH = na
+var Lvl lASL = na
+var Lvl lPMM = na
+var float gapPct = na
+var string pdHn = "PDH"
+var string pdLn = "PDL"
+var line ibMid = na   // faint IB midline from 10:30, no label
+var Lvl lASM = na
+var int gapDir = 0
+var bool midHit = false
+var bool gapDone = false
+var bool at11 = false
+var int ap = 0
+var bool apIn = false
+var bool apOver = false
+var float apGapPx = na
+var float rthOpen = na
+var float cumPV = 0.0
+var float cumV = 0.0
+var bool brokeH = false
+var bool brokeL = false
+var label oddsLb = na
+var int rtSide = 0
+var float rtLvl = na
+var float rtR = na
+var float rtHW = 0.0
+var int rtBar = na
+var bool rtTouched = false
+var Lvl lPush = na
+var Lvl lPrev = na
+// retest stats (all IB-break days, 2010–26): retest of the IB line, new high after it, failure through the IB mid
+RT_TOUCH = isNQ ? 93 : 95
+RT_NEWHI = isNQ ? 72 : 74   // new extreme after the pullback touches the IB line
+RT_FAIL  = isNQ ? 41 : 44
+RT_Q     = isNQ ? 38 : 41   // new extreme if the pullback reaches ¼ back inside the IB
+RT_MID   = isNQ ? 23 : 25   // new extreme if it reaches the IB mid
+RT_OTHER = isNQ ? 45 : 50   // reaches the other side after a 5m close through the mid
+var Lvl lQ = na
+var Lvl lMd = na
+// odds tables come from ES/NQ: hide them on markets they don't describe (metals, oil, Russell, crypto)
+otherMkt = str.contains(symKey, "GC") or str.contains(symKey, "CL") or str.contains(symKey, "SI") or str.contains(symKey, "PL") or str.contains(symKey, "RTY") or str.contains(symKey, "USD") or str.contains(symKey, "BTC") or str.contains(symKey, "ETH")
+hasOdds = mkt != "Auto" or not otherMkt
+
+// ───────── premarket + Asia tracking ─────────
+if inPM and not inPM[1]
+    pmH := high
+    pmL := low
+    pmT := time
+else if inPM
+    pmH := math.max(pmH, high)
+    pmL := math.min(pmL, low)
+if inAS and not inAS[1]
+    asH := high
+    asL := low
+    asT := time
+else if inAS
+    asH := math.max(asH, high)
+    asL := math.min(asL, low)
+if not inAS and inAS[1]
+    asHc := asH
+    asLc := asL
+    asTc := asT
+
+// ───────── new day ─────────
+if newDay
+    pdH := curH
+    pdL := curL
+    pdC := lastC
+    curH := high
+    curL := low
+    sessT := time
+    sessEnd := timestamp(TZ, year(time, TZ), month(time, TZ), dayofmonth(time, TZ), 16, 0)
+    oH := high
+    oL := low
+    oDone := false
+    oLean := 0
+    iH := high
+    iL := low
+    iDone := false
+    iLean := 0
+    lOH := na
+    lOL := na
+    lIH := na
+    lIL := na
+    lPH := na
+    lPL := na
+    lPMH := na
+    lPML := na
+    lASH := na
+    lASL := na
+    ibMid := na
+    lPMM := na
+    lASM := na
+    lGF := na
+    lGM := na
+    lT1 := na
+    lT2 := na
+    lT3 := na
+    lDead := na
+    gapDir := 0
+    midHit := false
+    gapDone := false
+    at11 := false
+    ap := 0
+    apIn := false
+    apOver := false
+    for l in today
+        if l.alive
+            l.alive := false
+            l.lb.set_text("")
+            l.ln.set_color(color.new(l.c, l.hid ? 100 : 85))
+    today.clear()
+    rthOpen := open
+    cumPV := 0.0
+    cumV := 0.0
+    brokeH := false
+    brokeL := false
+    rtSide := 0
+    rtTouched := false
+    rtHW := 0.0
+    lPush := na
+    lPrev := na
+    lQ := na
+    lMd := na
+    if showPD and not na(pdH) and pdH > pdL
+        pR0 = pdH - pdL
+        pos = (open - pdL) / pR0
+        string tH = "PDH"
+        string tL = "PDL"
+        string hTip = "Yesterday's RTH high."
+        string lTip = "Yesterday's RTH low."
+        if hasOdds and open > pdL and open < pdH
+            // INSIDE open: odds by where in yesterday's range we opened (bottom 20% … top 20%)
+            q = math.min(4, math.floor(pos * 5))
+            pH = isNQ ? IN_H_NQ.get(q) : IN_H_ES.get(q)
+            pL = isNQ ? IN_L_NQ.get(q) : IN_L_ES.get(q)
+            tH := "PDH · inside open · " + (pH >= 75 ? "magnet " : "") + s(pH)
+            tL := "PDL · inside open · " + (pL >= 75 ? "magnet " : "") + s(pL)
+            hTip := "Opened inside yesterday's range, " + str.tostring(math.round(pos * 100)) + "% of the way up → yesterday's high traded during the session " + s(pH) + " of days like this."
+            lTip := "Opened inside yesterday's range, " + str.tostring(math.round(pos * 100)) + "% of the way up → yesterday's low traded during the session " + s(pL) + " of days like this."
+        else if hasOdds
+            // OUTSIDE open: odds of retesting the nearest prior-day level, by gap size in yesterday's ranges
+            up = open >= pdH
+            g = up ? (open - pdH) / pR0 : (pdL - open) / pR0
+            q = g < 0.1 ? 0 : g < 0.25 ? 1 : g < 0.5 ? 2 : 3
+            rt = up ? (isNQ ? OUT_RT_UP_NQ.get(q) : OUT_RT_UP_ES.get(q)) : (isNQ ? OUT_RT_DN_NQ.get(q) : OUT_RT_DN_ES.get(q))
+            fr = up ? (isNQ ? OUT_FAR_UP_NQ.get(q) : OUT_FAR_UP_ES.get(q)) : (isNQ ? OUT_FAR_DN_NQ.get(q) : OUT_FAR_DN_ES.get(q))
+            hd = up ? (isNQ ? OUT_HLD_UP_NQ.get(q) : OUT_HLD_UP_ES.get(q)) : (isNQ ? OUT_HLD_DN_NQ.get(q) : OUT_HLD_DN_ES.get(q))
+            sz = q == 0 ? "tiny" : q == 1 ? "small" : q == 2 ? "medium" : "big"
+            nTip = "Opened " + (up ? "above yesterday's high" : "below yesterday's low") + " (" + sz + " gap, " + str.tostring(math.round(g * 100)) + "% of yesterday's range). Price comes back to it " + s(rt) + " of days like this. The day still closes " + (up ? "above" : "below") + " it " + s(hd) + " of the time — a retest is not a reversal."
+            fTip = "Opened outside yesterday's range on the other side. Reaching this level is rare: " + s(fr) + " of days."
+            if up
+                tH := "PDH · outside open ▲ · retest " + s(rt)
+                tL := "PDL · " + s(fr)
+                hTip := nTip
+                lTip := fTip
+            else
+                tL := "PDL · outside open ▼ · retest " + s(rt)
+                tH := "PDH · " + s(fr)
+                lTip := nTip
+                hTip := fTip
+        pdHn := str.contains(tH, "inside") ? "PDH · inside open" : str.contains(tH, "outside") ? "PDH · outside open ▲" : "PDH"
+        pdLn := str.contains(tL, "inside") ? "PDL · inside open" : str.contains(tL, "outside") ? "PDL · outside open ▼" : "PDL"
+        lPH := newLvl(time, pdH, cPd, line.style_solid, tH, hTip)
+        lPL := newLvl(time, pdL, cPd, line.style_solid, tL, lTip)
+    if showPM and not na(pmH) and pmH > pmL and time - pmT < 6 * 3600000
+        up = open >= (pmH + pmL) / 2
+        lPMH := newLvl(pmT, pmH, cPM, line.style_solid, "PMH · " + (up ? "magnet " + s(PM_NEAR) : s(PM_FAR)),
+             "Premarket high (4:00–9:30). Opened in the " + (up ? "upper" : "lower") + " half of the premarket range → traded during the NY session " + s(up ? PM_NEAR : PM_FAR) + " of days.")
+        lPML := newLvl(pmT, pmL, cPM, line.style_solid, "PML · " + (not up ? "magnet " + s(PM_NEAR) : s(PM_FAR)),
+             "Premarket low (4:00–9:30). Opened in the " + (up ? "upper" : "lower") + " half of the premarket range → traded during the NY session " + s(not up ? PM_NEAR : PM_FAR) + " of days.")
+        lPMM := newLvl(pmT, (pmH + pmL) / 2, cPM, line.style_dotted, "PM mid", "Premarket midline. Only the premarket level on price's side of this line is shown; the other one appears once a bar closes across it.")
+    if showAS and not na(asHc) and asHc > asLc and time - asTc < 20 * 3600000
+        aAbove = open > asHc
+        aBelow = open < asLc
+        aUp = open >= (asHc + asLc) / 2
+        tAH = aAbove ? "ASIA H · opened above" : aBelow ? "ASIA H · " + s(AS_OUT) : "ASIA H · " + (aUp ? "magnet " + s(AS_NEAR) : s(AS_FAR))
+        tAL = aBelow ? "ASIA L · opened below" : aAbove ? "ASIA L · " + s(AS_OUT) : "ASIA L · " + (not aUp ? "magnet " + s(AS_NEAR) : s(AS_FAR))
+        lASH := newLvl(asTc, asHc, cAS, line.style_solid, tAH, "Asia session high (8:00–17:00 Tokyo). Odds it trades during the NY session, given where 9:30 opened.")
+        lASL := newLvl(asTc, asLc, cAS, line.style_solid, tAL, "Asia session low (8:00–17:00 Tokyo). Odds it trades during the NY session, given where 9:30 opened.")
+        lASM := newLvl(asTc, (asHc + asLc) / 2, cAS, line.style_dotted, "Asia mid", "Asia midline. Only the Asia level on price's side of this line is shown; the other one appears once a bar closes across it.")
+    if showGap and not na(pdC)
+        g = (open - pdC) / pdC * 100
+        if math.abs(g) >= minGap
+            gapDir := g > 0 ? 1 : -1
+            gapPct := g
+            lGF := newLvl(time, pdC, cGap, line.style_solid, "GAP FILL · " + s(gapOdds(g)),
+                 str.tostring(math.abs(g), "#.##") + "% gap → fills " + s(gapOdds(g)) + " of the time. WAIT for a 5m close at the gap mid before trading toward the fill.")
+            lGM := newLvl(time, (open + pdC) / 2, cGap, line.style_dashed, "GAP MID",
+                 "A 5m close here → the gap fills " + s(GAP_MID) + " of the time.")
+else if inNY
+    curH := math.max(curH, high)
+    curL := math.min(curL, low)
+if inNY
+    lastC := close
+
+// ───────── 15m ORB (9:30–9:45) ─────────
+if inNY and inORB and not newDay
+    oH := math.max(oH, high)
+    oL := math.min(oL, low)
+if inORB
+    oC := close
+if inNY and not inORB and not oDone and not na(oH)
+    oDone := true
+    oLean := oC > (oH + oL) / 2 ? 1 : oC < (oH + oL) / 2 ? -1 : 0
+    if showORB
+        lOH := newLvl(sessT, oH, oLean > 0 ? cUp : cOrb, line.style_solid, oLean > 0 ? "ORB H · lean ▲ " + s(ORB_LEAN) : "ORB H",
+             oLean > 0 ? "9:45 closed above the ORB mid → the high breaks first " + s(ORB_LEAN) + " of days. Wait for the 10:30 IB read." : "15-minute opening range high.")
+        lOL := newLvl(sessT, oL, oLean < 0 ? cDn : cOrb, line.style_solid, oLean < 0 ? "ORB L · lean ▼ " + s(ORB_LEAN) : "ORB L",
+             oLean < 0 ? "9:45 closed below the ORB mid → the low breaks first " + s(ORB_LEAN) + " of days. Wait for the 10:30 IB read." : "15-minute opening range low.")
+
+// ───────── IB (9:30–10:30) + A+ ─────────
+if inNY and inIB and not newDay
+    iH := math.max(iH, high)
+    iL := math.min(iL, low)
+if inIB
+    iC := close
+if inNY and not inIB and not iDone and not na(iH)
+    iDone := true
+    R = iH - iL
+    m = (iH + iL) / 2
+    iLean := iC > m ? 1 : iC < m ? -1 : 0
+    outer = iLean > 0 ? iC >= iL + 0.75 * R : iLean < 0 ? iC <= iL + 0.25 * R : false
+    ap := (iLean != 0 and iLean == oLean and outer) ? iLean : 0
+    if showIB
+        string hT = "IBH"
+        string lT = "IBL"
+        string hTip = "Initial balance high (9:30–10:30)."
+        string lTip = "Initial balance low (9:30–10:30)."
+        if ap > 0
+            hT := "A+ LONG · wait for 5m close above"
+            hTip := "A+ day: ORB and IB both lean up and 10:30 closed in the top quarter of the IB. IB high breaks first " + s(AP_BRK) + ", day closes up " + s(AP_DAY) + ". ENTER on a 5m close above this line. Targets = dotted lines, out on a 5m close through the orange DEAD line."
+        else if ap < 0
+            lT := "A+ SHORT · wait for 5m close below"
+            lTip := "A+ day: ORB and IB both lean down and 10:30 closed in the bottom quarter of the IB. IB low breaks first " + s(AP_BRK) + ", day closes down " + s(AP_DAY) + ". ENTER on a 5m close below this line. Targets = dotted lines, out on a 5m close through the orange DEAD line."
+        else if iLean != 0 and iLean == oLean
+            if iLean > 0
+                hT := "IBH · lean ▲ " + s(IB_LEAN) + " · no A+"
+                hTip := "IB leans up (" + s(IB_LEAN) + ") but 10:30 didn't close strong enough for A+. Smaller size or wait."
+            else
+                lT := "IBL · lean ▼ " + s(IB_LEAN) + " · no A+"
+                lTip := "IB leans down (" + s(IB_LEAN) + ") but 10:30 didn't close strong enough for A+. Smaller size or wait."
+        else
+            hT := "IBH · MIXED · sit out"
+            hTip := "ORB and IB disagree. No A+ today — sit on your hands."
+        lIH := newLvl(sessT, iH, ap > 0 ? cUp : cIb, ap > 0 ? line.style_solid : line.style_dashed, hT, hTip)
+        lIL := newLvl(sessT, iL, ap < 0 ? cDn : cIb, ap < 0 ? line.style_solid : line.style_dashed, lT, lTip)
+        ibMid := line.new(sessT, (iH + iL) / 2, sessEnd, (iH + iL) / 2, xloc.bar_time, extend.none, color.new(cIb, 45), line.style_dashed, 2)
+        lOH.kill()
+        lOL.kill()
+    if showTgt and ap != 0
+        lvl = ap > 0 ? iH : iL
+        lT1   := newLvl(time, lvl + ap * 0.25 * R, ap > 0 ? cUp : cDn, line.style_dotted, "T1 · " + s(T1P) + " · take some", "+¼ of the IB range past the line. Reached " + s(T1P) + " of A+ breaks.")
+        lT2   := newLvl(time, lvl + ap * 0.50 * R, ap > 0 ? cUp : cDn, line.style_dotted, "T2 · " + s(T2P), "+½ of the IB range past the line. Reached " + s(T2P) + " of A+ breaks.")
+        lT3   := newLvl(time, lvl + ap * 1.00 * R, ap > 0 ? cUp : cDn, line.style_dotted, "RUNNER · " + s(T3P), "+1 full IB range past the line. Reached " + s(T3P) + " of A+ breaks — a bonus, not a plan.")
+        lDead := newLvl(time, m, cDead, line.style_dashed, "DEAD · close through = out", "IB mid. A 5m close back through here means the A+ failed — get out. Only " + s(DEADP) + " of A+ breaks do this. A close back inside the IB alone is normal.")
+    if ap != 0
+        alert("Zhuge A+ " + (ap > 0 ? "LONG" : "SHORT") + " set on " + syminfo.ticker + " — wait for 5m close " + (ap > 0 ? "above IB high" : "below IB low"), alert.freq_once_per_bar_close)
+
+// ───────── live: triggers, targets, fails ─────────
+if inNY and not newDay
+    if not na(lOH) and lOH.alive and close > lOH.px
+        lOH.done("ORB H ✔")
+    if not na(lOL) and lOL.alive and close < lOL.px
+        lOL.done("ORB L ✔")
+    if ap != 0 and not apIn and not apOver
+        if ap > 0 ? close > iH : close < iL
+            apIn := true
+            trigTip = "Triggered on a 5m close. Take some at T1, out on a 5m close through the DEAD line."
+            if ap > 0
+                lIH.tag("A+ LONG ✔ IN · manage at T1", trigTip)
+            else
+                lIL.tag("A+ SHORT ✔ IN · manage at T1", trigTip)
+            if showSig
+                label.new(time, ap > 0 ? low : high, ap > 0 ? "BUY · A+" : "SELL · A+", xloc.bar_time, yloc.price, ap > 0 ? cUp : cDn,
+                          ap > 0 ? label.style_label_up : label.style_label_down, color.white, size.small, text.align_center,
+                          (ap > 0 ? "Long" : "Short") + " entry: 5m close past the IB. Take some at T1, out on a 5m close through the orange DEAD line.")
+            alert("Zhuge A+ " + (ap > 0 ? "LONG" : "SHORT") + " TRIGGERED on " + syminfo.ticker, alert.freq_once_per_bar_close)
+        else if ap > 0 ? close < iL : close > iH
+            apOver := true
+            if ap > 0
+                lIH.done("A+ cancelled")
+            else
+                lIL.done("A+ cancelled")
+            lT1.done("T1 ✖")
+            lT2.done("T2 ✖")
+            lT3.done("RUN ✖")
+            lDead.done("DEAD ✖")
+    if apIn and not apOver and not na(lDead)
+        if lT1.alive and (ap > 0 ? high >= lT1.px : low <= lT1.px)
+            lT1.done("T1 ✔")
+            if showSig
+                label.new(time, lT1.px, "TAKE PROFIT", xloc.bar_time, yloc.price, color.new(ap > 0 ? cUp : cDn, 20),
+                          ap > 0 ? label.style_label_down : label.style_label_up, color.white, size.tiny, text.align_center, "T1 reached — take some off. Runner aims at T2.")
+        if ap > 0 ? high >= lT2.px : low <= lT2.px
+            lT2.done("T2 ✔")
+        if ap > 0 ? high >= lT3.px : low <= lT3.px
+            lT3.done("RUNNER ✔")
+        if ap > 0 ? close < lDead.px : close > lDead.px
+            apOver := true
+            lDead.done("A+ FAILED ✖ out")
+            if showSig
+                label.new(time, close, "EXIT", xloc.bar_time, yloc.price, cDead, ap > 0 ? label.style_label_up : label.style_label_down, color.black, size.small, text.align_center, "5m close back through the IB mid — the A+ failed. Out.")
+            alert("Zhuge A+ FAILED on " + syminfo.ticker + " — close back through IB mid", alert.freq_once_per_bar_close)
+    if not na(lPH) and lPH.alive and high >= lPH.px
+        lPH.done("PDH ✔")
+    if not na(lPL) and lPL.alive and low <= lPL.px
+        lPL.done("PDL ✔")
+    if not na(lPMH) and lPMH.alive and high >= lPMH.px
+        lPMH.done("PMH ✔")
+    if not na(lPML) and lPML.alive and low <= lPML.px
+        lPML.done("PML ✔")
+    if not na(lASH) and lASH.alive and high >= lASH.px
+        lASH.done("ASIA H ✔")
+    if not na(lASL) and lASL.alive and low <= lASL.px
+        lASL.done("ASIA L ✔")
+    midVis(lPMH, lPML, lPMM)
+    midVis(lASH, lASL, lASM)
+    if gapDir != 0 and not gapDone and not na(lGF)
+        if not midHit and (gapDir > 0 ? close <= lGM.px : close >= lGM.px)
+            midHit := true
+            lGM.done("MID ✔")
+            lGF.tag("GAP FILL · target " + s(GAP_MID), "The gap mid closed → the fill is the target, " + s(GAP_MID) + " of the time.")
+        if gapDir > 0 ? close <= lGF.px : close >= lGF.px
+            gapDone := true
+            lGF.done("GAP ✔ filled")
+            lGM.done("MID ✔")
+        else if after11 and not at11
+            at11 := true
+            lGF.tag("GAP · stale " + s(GAP_11) + " · skip", "Still open at 11:00 → only " + s(GAP_11) + " fill later. Don't trade the fill.")
+    for l in today
+        l.roll()
+// ───────── live day odds (updates through the day) ─────────
+if inNY and not na(rthOpen)
+    tp = (high + low + close) / 3
+    cumPV += tp * volume
+    cumV += volume
+    if iDone
+        if close > iH
+            brokeH := true
+        if close < iL
+            brokeL := true
+    vw = cumV > 0 ? cumPV / cumV : close
+    closeMin = (hour(time_close, TZ) * 60 + minute(time_close, TZ))
+    if showBrk and hasOdds and closeMin >= 600
+        bb = math.min(11, math.floor((closeMin - 600) / 30))
+        av = close > vw
+        pR = pdH - pdL
+        R2 = iH - iL
+        if not na(lIH) and lIH.alive and iDone and R2 > 0 and not brokeH
+            dH = math.max(iH - close, 0) / R2
+            o1 = brokeL ? dblOdds(bb, close > vw, dH) : brkOdds("IBH", bb, av, dH)
+            lIH.lb.set_text(o1 < 0 ? lIH.base : lIH.base + (brokeL ? " · double break " : " · breaks ") + s(o1))
+            lIH.lb.set_tooltip(brokeL ? "The IB low already broke. Days like this (time, distance, VWAP side) also closed through the IB high " + s(math.max(o1, 0)) + " of the time." : "Chance of a 5m close above the IB high before 4pm, from days with the same time, distance and VWAP side.")
+        if not na(lIH) and lIH.alive and brokeH
+            lIH.lb.set_text(lIH.base + " · broken ✔")
+        if not na(lIL) and lIL.alive and brokeL
+            lIL.lb.set_text(lIL.base + " · broken ✔")
+        if not na(lIL) and lIL.alive and iDone and R2 > 0 and not brokeL
+            dL = math.max(close - iL, 0) / R2
+            o2 = brokeH ? dblOdds(bb, close < vw, dL) : brkOdds("IBL", bb, av, dL)
+            lIL.lb.set_text(o2 < 0 ? lIL.base : lIL.base + (brokeH ? " · double break " : " · breaks ") + s(o2))
+            lIL.lb.set_tooltip(brokeH ? "The IB high already broke. Days like this (time, distance, VWAP side) also closed through the IB low " + s(math.max(o2, 0)) + " of the time." : "Chance of a 5m close below the IB low before 4pm, from days with the same time, distance and VWAP side.")
+        if not na(lPH) and lPH.alive and pR > 0
+            o3 = brkOdds("PDH", bb, av, math.max(pdH - close, 0) / pR)
+            lPH.lb.set_text(o3 < 0 ? lPH.base : pdHn + " · hit " + s(o3))
+        if not na(lPL) and lPL.alive and pR > 0
+            o4 = brkOdds("PDL", bb, av, math.max(close - pdL, 0) / pR)
+            lPL.lb.set_text(o4 < 0 ? lPL.base : pdLn + " · hit " + s(o4))
+    if showBrk and hasOdds and closeMin > 570
+        b2 = math.min(12, math.floor((closeMin - 571) / 30))
+        dblTag(lPMH, lPML, false, b2, vw, "PMH", "PML", "premarket")
+        dblTag(lASH, lASL, true, b2, vw, "ASIA H", "ASIA L", "Asia")
+    if showGap and hasOdds and gapDir != 0 and not gapDone and not na(lGF) and lGF.alive
+        gb = math.min(12, math.floor((closeMin - 571) / 30))
+        gSz = math.abs(rthOpen - lGF.px)
+        if gSz > 0
+            gLeft = math.max(gapDir > 0 ? close - lGF.px : lGF.px - close, 0) / gSz
+            go = gapLive(gb, gapPct, gLeft)
+            if go >= 0
+                gTxt = after11 and go < 35 ? "GAP · stale · fills " + s(go) + " · skip" : midHit and go >= 50 ? "GAP FILL · target " + s(go) : "GAP FILL · " + s(go)
+                lGF.lb.set_text(gTxt)
+                lGF.lb.set_tooltip(str.tostring(math.abs(gapPct), "#.##") + "% gap, " + str.tostring(math.round(gLeft * 100)) + "% of it still open at this time → gaps like this filled before 4pm " + s(go) + " of the time." + (midHit ? " The gap mid already closed." : " A 5m close at the gap mid is the trigger to trade toward the fill."))
+    if showOdds and hasOdds
+        if not na(oddsLb)
+            oddsLb.delete()
+        string txt = ""
+        string tip = ""
+        color oc = color.gray
+        if closeMin < 600
+            txt := "ODDS · from 10:00"
+            tip := "Live day odds start at 10:00 ET."
+        else
+            b = math.min(11, math.floor((closeMin - 600) / 30))
+            ibs = not iDone ? 0 : brokeH and brokeL ? 3 : brokeH ? 1 : brokeL ? 2 : 0
+            k = b * 16 + (close > rthOpen ? 8 : 0) + (close > vw ? 4 : 0) + ibs
+            pUp = isNQ ? ODDS_P_NQ.get(k) : ODDS_P_ES.get(k)
+            nn = isNQ ? ODDS_N_NQ.get(k) : ODDS_N_ES.get(k)
+            state = (close > rthOpen ? "above open" : "below open") + ", " + (close > vw ? "above VWAP" : "below VWAP") + ", IB " + (ibs == 0 ? "not broken" : ibs == 1 ? "high broken" : ibs == 2 ? "low broken" : "both broken")
+            if nn < 30 or pUp < 0
+                txt := "ODDS · thin data"
+                tip := "Fewer than 30 past days looked like this (" + state + "). No call."
+            else
+                upSide = pUp >= 50
+                pct = upSide ? pUp : 100 - pUp
+                txt := (pct >= 65 ? (upSide ? "LEAN BUY · " : "LEAN SELL · ") : "COIN FLIP · ") + "day closes " + (upSide ? "UP " : "DOWN ") + str.tostring(pct) + "%"
+                oc := pct < 65 ? color.gray : upSide ? cUp : cDn
+                tip := "Days like today at this time (" + state + "): " + str.tostring(pct) + "% closed " + (upSide ? "up" : "down") + " from the 9:30 open. Based on " + str.tostring(nn) + " past days. Updates every 30 minutes."
+        oddsLb := label.new(time, curL - atrGap * 2, txt, xloc.bar_time, yloc.price, color(na), label.style_label_left, oc, tSize, text.align_left, tip)
+
+// ───────── retest guide: shows only from the first IB break until the pre-pullback high is retaken ─────────
+if inNY and iDone and showRT
+    if rtSide == 0 and (brokeH or brokeL)
+        rtSide := brokeH ? 1 : -1
+        rtLvl := rtSide > 0 ? iH : iL
+        rtR := iH - iL
+        rtBar := bar_index
+        rtHW := rtSide > 0 ? high - rtLvl : rtLvl - low
+        if rtR > 0
+            lPush := newLvl(time, rtLvl + rtSide * 0.2 * rtR, color.new(rtSide > 0 ? cUp : cDn, 30), line.style_dotted, "1st push · then pullback to IB " + s(RT_TOUCH),
+                 "After an IB break the first push usually runs about 0.2× the IB range, then pulls back to touch the IB line (" + s(RT_TOUCH) + " of break days, usually ~11:10). Don't chase the breakout — the retest usually gives a better price.")
+    else if rtSide != 0 and not rtTouched and bar_index > rtBar
+        rtHW := math.max(rtHW, rtSide > 0 ? high - rtLvl : rtLvl - low)
+        if rtSide > 0 ? low <= rtLvl : high >= rtLvl
+            rtTouched := true
+            reached = rtHW >= 0.2 * rtR
+            if not na(lPush)
+                lPush.done(reached ? "PUSH ✔" : "PUSH ✖")
+            if rtHW > 0
+                lPrev := newLvl(time, rtLvl + rtSide * rtHW, color.new(rtSide > 0 ? cUp : cDn, 10), line.style_dotted, "PREV " + (rtSide > 0 ? "HIGH" : "LOW") + " · retaken " + s(RT_NEWHI) + " · fails " + s(RT_FAIL),
+                     "Retest of the IB line done. From here, price beat the pre-pullback extreme " + s(RT_NEWHI) + " of the time. Watch the ¼-inside line: if the pullback reaches it, that drops to " + s(RT_Q) + ".")
+            lQ := newLvl(time, rtLvl - rtSide * 0.25 * rtR, color.new(color.orange, 20), line.style_dotted, "¼ IN · new " + (rtSide > 0 ? "high" : "low") + " drops to " + s(RT_Q),
+                 "A healthy retest stays near the IB line. If the pullback gets a quarter of the way back inside the IB, the break weakens: only " + s(RT_Q) + " go on to a new extreme and about 1 in 3 days close beyond the line.")
+            if ap == 0
+                lMd := newLvl(time, (iH + iL) / 2, color.new(cDead, 0), line.style_dashed, "IB MID · break mostly done (" + s(RT_MID) + ")",
+                     "If the pullback reaches the IB mid, only " + s(RT_MID) + " still make a new extreme. A 5m close through it → price reaches the other side of the IB about " + s(RT_OTHER) + " of the time.")
+    else if rtTouched and not na(lPrev) and lPrev.alive
+        if rtSide > 0 ? high > lPrev.px : low < lPrev.px
+            lPrev.done("PREV " + (rtSide > 0 ? "HIGH" : "LOW") + " ✔ retaken")
+            lQ.done("")
+            lMd.done("")
+        else
+            if not na(lQ) and lQ.alive and (rtSide > 0 ? low <= lQ.px : high >= lQ.px)
+                lQ.done("¼ IN ✔ · break weakening")
+            if not na(lMd) and lMd.alive and (rtSide > 0 ? low <= lMd.px : high >= lMd.px)
+                lMd.done("MID ✔ · break likely failed")
+            if rtSide > 0 ? close < (iH + iL) / 2 : close > (iH + iL) / 2
+                lPrev.done("break failed ✖")
+
+// ───────── tag layout (runs last): same-price tags merge into one, close ones get the next column ─────────
+if inNY and not newDay
+    n = today.size()
+    if n > 0
+        pxs = array.new_float()
+        for l in today
+            pxs.push(l.px)
+            if l.alive and not l.hid
+                t0 = l.lb.get_text()
+                if t0 == "" and l.base != ""
+                    l.lb.set_text(l.base)
+                else if str.contains(t0, " + ")
+                    l.lb.set_text(str.split(t0, " + ").get(0))
+        idx = pxs.sort_indices(order.ascending)
+        colLast = array.new_float()
+        colLen = array.new_int()
+        barMs = timeframe.in_seconds() * 1000
+        Lvl prev = na
+        for k = 0 to n - 1
+            l = today.get(idx.get(k))
+            if l.alive and not l.hid
+                if not na(prev) and l.px - prev.px <= atrGap * 0.2
+                    // practically the same price: one tag carries both names
+                    nm = str.split(l.lb.get_text(), " ·").get(0)
+                    pt = prev.lb.get_text()
+                    if nm != "" and not str.contains(pt, nm)
+                        prev.lb.set_text(pt + " + " + nm)
+                    l.lb.set_text("")
+                else
+                    int col = 0
+                    while col < colLast.size() and l.px - colLast.get(col) < atrGap
+                        col += 1
+                    tl = str.length(l.lb.get_text())
+                    if col == colLast.size()
+                        colLast.push(l.px)
+                        colLen.push(tl)
+                    else
+                        colLast.set(col, l.px)
+                        colLen.set(col, math.max(colLen.get(col), tl))
+                    int off = 0
+                    if col > 0
+                        for j = 0 to col - 1
+                            off += colLen.get(j) + 3
+                    x = time + math.round(off * barMs * colBars / 18)
+                    l.lb.set_xy(x, l.px)
+                    prev := l

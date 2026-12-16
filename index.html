@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e1014">
+<meta name="description" content="Mount Hsui Soan">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Mount Hsui">
+<meta name="format-detection" content="telephone=no">
+<link rel="stylesheet" href="./ios.css">
+<title>Mount Hsui Soan</title>
+<style>
+html,body{height:100%;margin:0;background:#131722;color:#d1d4dc;font:13px system-ui,Segoe UI,sans-serif}
+body{display:flex;flex-direction:column}
+#replay{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:7px 12px;background:#181c27;border-bottom:1px solid #2a2e39}
+#replay .brand{font-weight:700;letter-spacing:.08em;color:#f5c542}
+#replay .sep{width:1px;height:18px;background:#2a2e39}
+#replay input,#replay select,#replay button{font:inherit;color:inherit;background:#232838;border:1px solid #363c4e;border-radius:5px;padding:5px 9px;color-scheme:dark}
+#replay button{cursor:pointer}#replay button:hover:not(:disabled){background:#2c3348}
+#replay button:disabled{opacity:.4;cursor:default}
+#replay .status{color:#9ecbff}#replay .grow{flex:1}#replay .hint{color:#6a7186;font-size:12px}
+#replay label{display:flex;align-items:center;gap:6px}
+#workspace{flex:1;min-height:0;position:relative}
+</style>
+</head>
+<body>
+<div id="replay"></div>
+<div id="workspace"></div>
+<script src="./theme.js"></script>
+<script type="module" src="./app.js"></script>
+<script src="./vesttrade.js" defer></script>
+<script src="./layout.js" defer></script>
+<div id="pwa-load" role="status" aria-live="polite" hidden><span id="pwa-load-txt">Saving charts for offline use…</span><span id="pwa-load-bar"><i></i></span></div>
+<script src="./pwa.js" defer></script>
+</body>
+</html>
