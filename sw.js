@@ -1,5 +1,5 @@
 // Mount Hsui Soan offline cache (iPhone home-screen version). Cache-first, versioned.
-const VERSION = 'mhs-ios-2593daf134';
+const VERSION = 'mhs-ios-dec29data-1';
 const PRECACHE = [
  "./",
  "./app.js",
