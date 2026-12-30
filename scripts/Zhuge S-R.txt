@@ -1,0 +1,610 @@
+//@version=6
+// Zhuge Support & Resistance
+// Draws a line where each big move started and ended. Lines only, no arrows.
+// Shows past levels too. The 1-hour levels are fixed for each session, from 6:00 PM ET to the next 6:00 PM ET.
+// App version (extended white lines): builds its own 1-hour candles from the chart bars (5m or 15m chart). Optional 5m/15m higher time frame slots are not drawn here.
+// Everything is measured in average candles, so it adapts to any symbol and time frame.
+indicator("Zhuge Support & Resistance", shorttitle="Zhuge S/R", overlay=true, max_lines_count=500, max_labels_count=100, max_bars_back=1000)
+
+grp0 = "On / Off"
+showLv    = input.bool(false, "Support and resistance levels", group=grp0)
+showHist  = input.bool(true, "History: past levels", group=grp0, tooltip="On = as many past levels as TradingView allows (about 230 moves). Off = only the newest ones.")
+showHtf   = input.bool(true, "Higher time frame levels (all)", group=grp0)
+showHtfHi = input.bool(true, "History: past higher time frame levels", group=grp0)
+showHtfLb = input.bool(true, "Higher time frame labels", group=grp0)
+grp1 = "Levels"
+minMove   = input.float(2.5, "Smallest move (x average candle)", minval=1.0, step=0.25, group=grp1, tooltip="Raise it to see only bigger moves.")
+turnK     = input.float(1.5, "Pullback that ends a move (x average candle)", minval=0.5, step=0.25, group=grp1, tooltip="Raise it so moves run through small pauses.")
+howMany   = input.int(10, "Moves to keep when history is off", minval=1, maxval=200, group=grp1)
+extendLv  = input.bool(false, "Extend the newest 2 levels to the right", group=grp1)
+extendHtf = input.bool(true, "Keep 1-hour lines from past sessions, extended right", group=grp1, tooltip="On = every 1-hour level stays on the chart from where it was made and runs to the right edge. A newer level that lands too close to an older one replaces it.")
+maxKeep   = input.int(40, "How many extended 1-hour lines to keep", minval=2, maxval=200, group=grp1)
+srCol     = input.color(color.white, "Extended line color", group=grp1)
+srBoth    = input.bool(true, "Run lines across the whole chart (left and right)", group=grp1)
+srPx      = input.bool(true, "Show the price on each extended line", group=grp1)
+grp2 = "Higher time frame levels"
+use1 = input.bool(false, "First", inline="a", group=grp2)
+tf1  = input.timeframe("5", "", inline="a", group=grp2)
+col1 = input.color(#4da3ff, "", inline="a", group=grp2)
+use2 = input.bool(false, "Second", inline="b", group=grp2)
+tf2  = input.timeframe("15", "", inline="b", group=grp2)
+col2 = input.color(#c77dff, "", inline="b", group=grp2)
+use3 = input.bool(true, "Third", inline="c", group=grp2)
+tf3  = input.timeframe("60", "", inline="c", group=grp2)
+col3 = input.color(#ff9f1c, "", inline="c", group=grp2)
+htfMode = input.string("Newest move", "Which levels to show", options=["Newest move", "Nearest to price"], group=grp2, tooltip="Newest move = where the most current move on that time frame started and ended.")
+mergeK = input.float(1.0, "Merge levels closer than (x average candle)", minval=0.0, step=0.25, group=grp2, tooltip="When levels are this close, keep the newest level and drop the older one. With 1-hour levels on, the distance is fixed at 6:00 PM ET for the whole session.")
+grp3 = "Colors"
+lvCol = input.color(#ffd633, "Level", group=grp3)
+
+// Edge of the candle bodies around a turn (2 candles each side)
+f_edge(int off, int side) =>
+    float r = na
+    for k = math.max(off - 2, 0) to off + 2
+        float b = side == 1 ? math.max(open[k], close[k]) : math.min(open[k], close[k])
+        r := na(r) ? b : side == 1 ? math.max(r, b) : math.min(r, b)
+    r
+
+// If price chopped for 5+ candles first, start the move at the last turn before it really went
+f_start(int offA, int offB, int dir, float avg) =>
+    int best = offA
+    float bestV = 0.0
+    int n = offA - offB
+    float tot = dir == 1 ? high[offB] - low[offA] : high[offA] - low[offB]
+    if n >= 7 and n < 400
+        for q = 5 to n - 2
+            int k = offA - q
+            bool isTurn = dir == 1 ? low[k] <= low[k + 1] and low[k] <= low[k - 1] : high[k] >= high[k + 1] and high[k] >= high[k - 1]
+            if isTurn
+                float sz = dir == 1 ? high[offB] - low[k] : high[k] - low[offB]
+                if sz >= 0.7 * tot and sz >= minMove * avg
+                    float before = math.max(tot - sz, 0.0000001) / q
+                    float after = sz / (k - offB)
+                    if after >= 2 * before and after > bestV
+                        bestV := after
+                        best := k
+    best
+
+// Finds each move. Returns: a move just finished (yes/no, times, levels), then the two levels to show for this time frame.
+f_moves(bool wantNear) =>
+    var int dir = 0
+    var float hiP = na
+    var int hiB = 0
+    var float loP = na
+    var int loB = 0
+    var int pB = -1
+    var float lastS = na
+    var float lastE = na
+    var int lastST = 0
+    var int lastET = 0
+    var array<float> lvP = array.new<float>()
+    var array<int> lvT = array.new<int>()
+    float avg = ta.sma(ta.tr(true), 50)
+    int endB = -1
+    int endD = 0
+    bool done = false
+    if not na(avg)
+        if na(hiP)
+            hiP := high
+            hiB := bar_index
+            loP := low
+            loB := bar_index
+        if dir >= 0 and high > hiP
+            hiP := high
+            hiB := bar_index
+        if dir <= 0 and low < loP
+            loP := low
+            loB := bar_index
+        float thr = turnK * avg
+        if dir >= 0 and hiP - low >= thr and hiB < bar_index
+            endB := hiB
+            endD := 1
+            dir := -1
+            loP := low
+            loB := bar_index
+        else if dir <= 0 and high - loP >= thr and loB < bar_index
+            endB := loB
+            endD := -1
+            dir := 1
+            hiP := high
+            hiB := bar_index
+        if endB >= 0
+            if pB >= 0 and bar_index - pB < 900
+                int a = bar_index - pB
+                int b = bar_index - endB
+                float sz = endD == 1 ? high[b] - low[a] : high[a] - low[b]
+                if sz >= minMove * avg
+                    int s = f_start(a, b, endD, avg)
+                    done := true
+                    lastS := f_edge(s, -endD)
+                    lastST := time[s]
+                    lastE := f_edge(b, endD)
+                    lastET := time[b]
+                    if wantNear
+                        array.push(lvP, lastS)
+                        array.push(lvT, lastST)
+                        array.push(lvP, lastE)
+                        array.push(lvT, lastET)
+                        if array.size(lvP) > 80
+                            array.shift(lvP)
+                            array.shift(lvT)
+                            array.shift(lvP)
+                            array.shift(lvT)
+            pB := endB
+    // The move happening right now (updates every tick)
+    bool live = false
+    float curS = lastS
+    int curST = lastST
+    float curE = lastE
+    int curET = lastET
+    if not na(avg) and pB >= 0 and dir != 0 and bar_index - pB < 900
+        int a = bar_index - pB
+        int b = bar_index - (dir == 1 ? hiB : loB)
+        float sz = dir == 1 ? high[b] - low[a] : high[a] - low[b]
+        if sz >= minMove * avg and a > b
+            int s = f_start(a, b, dir, avg)
+            live := true
+            curS := f_edge(s, -dir)
+            curST := time[s]
+            curE := f_edge(b, dir)
+            curET := time[b]
+    // Nearest level above and below price, if that choice is picked
+    float upP = na
+    int upT = 0
+    float dnP = na
+    int dnT = 0
+    if wantNear
+        if curS > close
+            upP := curS
+            upT := curST
+        else if not na(curS)
+            dnP := curS
+            dnT := curST
+        if curE > close and (na(upP) or curE < upP)
+            upP := curE
+            upT := curET
+        if curE <= close and (na(dnP) or curE > dnP)
+            dnP := curE
+            dnT := curET
+        if array.size(lvP) > 0
+            for k = 0 to array.size(lvP) - 1
+                float v = array.get(lvP, k)
+                if v > close and (na(upP) or v <= upP)
+                    upP := v
+                    upT := array.get(lvT, k)
+                if v <= close and (na(dnP) or v >= dnP)
+                    dnP := v
+                    dnT := array.get(lvT, k)
+    [done, lastST, lastS, lastET, lastE, live, curST, curS, curET, curE, upT, upP, dnT, dnP]
+
+bool nearMode = htfMode == "Nearest to price"
+f_levels() =>
+    [a1, a2, a3, a4, a5, a6, sT, sP, eT, eP, uT, uP, dT, dP] = f_moves(nearMode)
+    [nearMode ? uT : sT, nearMode ? uP : sP, nearMode ? dT : eT, nearMode ? dP : eP]
+
+[mDone, mST, mSL, mET, mEL, mLive, cST, cSL, cET, cEL, x1, x2, x3, x4] = f_moves(false)
+
+
+int secs = timeframe.in_seconds()
+int step = secs * 1000
+bool chartOk = secs == 300 or secs == 900
+bool ok1 = showHtf and use1 and timeframe.in_seconds(tf1) > secs
+bool ok2 = showHtf and use2 and timeframe.in_seconds(tf2) > secs
+bool ok3 = showHtf and use3 and timeframe.in_seconds(tf3) > secs
+bool lock1 = ok1 and timeframe.in_seconds(tf1) == 3600
+bool lock2 = ok2 and timeframe.in_seconds(tf2) == 3600
+bool lock3 = ok3 and timeframe.in_seconds(tf3) == 3600
+bool anyLock = lock1 or lock2 or lock3
+
+// CME Globex session starts at 6:00 PM New York time, including daylight saving changes.
+f_day_open(int t) =>
+    timestamp("America/New_York", year(t, "America/New_York"), month(t, "America/New_York"), dayofmonth(t, "America/New_York"), 18, 0)
+
+f_session_start(int t) =>
+    int s = na
+    if not na(t)
+        int todayOpen = f_day_open(t)
+        if t >= todayOpen
+            s := todayOpen
+        else
+            int noon = timestamp("America/New_York", year(t, "America/New_York"), month(t, "America/New_York"), dayofmonth(t, "America/New_York"), 12, 0)
+            s := f_day_open(noon - 86400000)
+    s
+
+// App version: build the 1-hour candles from the chart's own 5m/15m bars (no request.security).
+// Hours are aligned to the clock hour in New York time (6 PM ET is on the hour).
+var array<float> hO = array.new<float>()
+var array<float> hH = array.new<float>()
+var array<float> hL = array.new<float>()
+var array<float> hC = array.new<float>()
+var array<int> hT = array.new<int>()
+var array<float> hAvg = array.new<float>()
+var array<float> hTR = array.new<float>()
+var int curHour = na
+var float bO = na
+var float bH = na
+var float bL = na
+var float bC = na
+
+// Swing state on the hourly candles (same rules as f_moves)
+var int sDir = 0
+var float sHiP = na
+var int sHiB = 0
+var float sLoP = na
+var int sLoB = 0
+var int sPB = -1
+var float sLastS = na
+var float sLastE = na
+var int sLastST = 0
+var int sLastET = 0
+var array<float> sLvP = array.new<float>()
+var array<int> sLvT = array.new<int>()
+var float sCurS = na
+var float sCurE = na
+var int sCurST = 0
+var int sCurET = 0
+var float sUpP = na
+var float sDnP = na
+var int sUpT = 0
+var int sDnT = 0
+
+f_hedge(int t, int off, int side) =>
+    float r = na
+    for k = math.max(off - 2, 0) to off + 2
+        int j = t - k
+        if j >= 0
+            float b = side == 1 ? math.max(array.get(hO, j), array.get(hC, j)) : math.min(array.get(hO, j), array.get(hC, j))
+            r := na(r) ? b : side == 1 ? math.max(r, b) : math.min(r, b)
+    r
+
+f_hstart(int t, int offA, int offB, int dir, float avg) =>
+    int best = offA
+    float bestV = 0.0
+    int n = offA - offB
+    float tot = dir == 1 ? array.get(hH, t - offB) - array.get(hL, t - offA) : array.get(hH, t - offA) - array.get(hL, t - offB)
+    if n >= 7 and n < 400
+        for q = 5 to n - 2
+            int k = offA - q
+            bool isTurn = dir == 1 ? array.get(hL, t - k) <= array.get(hL, t - k - 1) and array.get(hL, t - k) <= array.get(hL, t - k + 1) : array.get(hH, t - k) >= array.get(hH, t - k - 1) and array.get(hH, t - k) >= array.get(hH, t - k + 1)
+            if isTurn
+                float sz = dir == 1 ? array.get(hH, t - offB) - array.get(hL, t - k) : array.get(hH, t - k) - array.get(hL, t - offB)
+                if sz >= 0.7 * tot and sz >= minMove * avg
+                    float before = math.max(tot - sz, 0.0000001) / q
+                    float after = sz / (k - offB)
+                    if after >= 2 * before and after > bestV
+                        bestV := after
+                        best := k
+    best
+
+// Process the hourly candle that just closed (the last one in the arrays).
+f_hour_closed() =>
+    int t = array.size(hO) - 1
+    float h1 = array.get(hH, t)
+    float l1 = array.get(hL, t)
+    float c1 = array.get(hC, t)
+    float tr = t == 0 ? h1 - l1 : math.max(h1 - l1, math.max(math.abs(h1 - array.get(hC, t - 1)), math.abs(l1 - array.get(hC, t - 1))))
+    array.push(hTR, tr)
+    float avg = na
+    if t >= 49
+        float sm = 0.0
+        for k = t - 49 to t
+            sm += array.get(hTR, k)
+        avg := sm / 50
+    array.push(hAvg, avg)
+    int endB = -1
+    int endD = 0
+    if not na(avg)
+        if na(sHiP)
+            sHiP := h1
+            sHiB := t
+            sLoP := l1
+            sLoB := t
+        if sDir >= 0 and h1 > sHiP
+            sHiP := h1
+            sHiB := t
+        if sDir <= 0 and l1 < sLoP
+            sLoP := l1
+            sLoB := t
+        float thr = turnK * avg
+        if sDir >= 0 and sHiP - l1 >= thr and sHiB < t
+            endB := sHiB
+            endD := 1
+            sDir := -1
+            sLoP := l1
+            sLoB := t
+        else if sDir <= 0 and h1 - sLoP >= thr and sLoB < t
+            endB := sLoB
+            endD := -1
+            sDir := 1
+            sHiP := h1
+            sHiB := t
+        if endB >= 0
+            if sPB >= 0 and t - sPB < 900
+                int a = t - sPB
+                int b = t - endB
+                float sz = endD == 1 ? array.get(hH, t - b) - array.get(hL, t - a) : array.get(hH, t - a) - array.get(hL, t - b)
+                if sz >= minMove * avg
+                    int s = f_hstart(t, a, b, endD, avg)
+                    sLastS := f_hedge(t, s, -endD)
+                    sLastST := array.get(hT, t - s)
+                    sLastE := f_hedge(t, b, endD)
+                    sLastET := array.get(hT, t - b)
+                    if nearMode
+                        array.push(sLvP, sLastS)
+                        array.push(sLvT, sLastST)
+                        array.push(sLvP, sLastE)
+                        array.push(sLvT, sLastET)
+                        if array.size(sLvP) > 80
+                            array.shift(sLvP)
+                            array.shift(sLvT)
+                            array.shift(sLvP)
+                            array.shift(sLvT)
+            sPB := endB
+    float curS = sLastS
+    int curST = sLastST
+    float curE = sLastE
+    int curET = sLastET
+    if not na(avg) and sPB >= 0 and sDir != 0 and t - sPB < 900
+        int a = t - sPB
+        int b = t - (sDir == 1 ? sHiB : sLoB)
+        float sz = sDir == 1 ? array.get(hH, t - b) - array.get(hL, t - a) : array.get(hH, t - a) - array.get(hL, t - b)
+        if sz >= minMove * avg and a > b
+            int s = f_hstart(t, a, b, sDir, avg)
+            curS := f_hedge(t, s, -sDir)
+            curST := array.get(hT, t - s)
+            curE := f_hedge(t, b, sDir)
+            curET := array.get(hT, t - b)
+    sCurS := curS
+    sCurE := curE
+    sCurST := curST
+    sCurET := curET
+    if nearMode
+        float upP = na
+        int upT = 0
+        float dnP = na
+        int dnT = 0
+        if curS > c1
+            upP := curS
+            upT := curST
+        else if not na(curS)
+            dnP := curS
+            dnT := curST
+        if curE > c1 and (na(upP) or curE < upP)
+            upP := curE
+            upT := curET
+        if curE <= c1 and (na(dnP) or curE > dnP)
+            dnP := curE
+            dnT := curET
+        if array.size(sLvP) > 0
+            for k = 0 to array.size(sLvP) - 1
+                float v = array.get(sLvP, k)
+                if v > c1 and (na(upP) or v <= upP)
+                    upP := v
+                    upT := array.get(sLvT, k)
+                if v <= c1 and (na(dnP) or v >= dnP)
+                    dnP := v
+                    dnT := array.get(sLvT, k)
+        sUpP := upP
+        sDnP := dnP
+        sUpT := upT
+        sDnT := dnT
+    true
+
+int sessNow = f_session_start(time)
+bool newSess = bar_index == 0
+if bar_index > 0
+    newSess := sessNow != f_session_start(time[1])
+
+int hr = timestamp("America/New_York", year(time, "America/New_York"), month(time, "America/New_York"), dayofmonth(time, "America/New_York"), hour(time, "America/New_York"), 0)
+bool hourClosed = false
+if chartOk
+    if na(curHour)
+        curHour := hr
+        bO := open
+        bH := high
+        bL := low
+        bC := close
+    else if hr != curHour
+        array.push(hO, bO)
+        array.push(hH, bH)
+        array.push(hL, bL)
+        array.push(hC, bC)
+        array.push(hT, curHour)
+        f_hour_closed()
+        hourClosed := true
+        curHour := hr
+        bO := open
+        bH := high
+        bL := low
+        bC := close
+    else
+        bH := math.max(bH, high)
+        bL := math.min(bL, low)
+        bC := close
+
+float avgC = ta.sma(ta.tr(true), 50)
+
+// Hold the whole set on the chart until the next session.
+var int lockSess = na
+var int lockT1 = 0
+var float lockP1 = na
+var int lockT2 = 0
+var float lockP2 = na
+var float lockAvg = na
+var float lockClose = na
+if chartOk and (newSess or na(lockSess) or lockSess != sessNow)
+    lockSess := sessNow
+    lockT1 := 0
+    lockP1 := na
+    lockT2 := 0
+    lockP2 := na
+    lockAvg := avgC[1]
+    lockClose := close[1]
+    // only lock if the hourly candle right before this session has been closed and processed
+    if array.size(hT) > 0 and hourClosed
+        lockT1 := nearMode ? sUpT : sCurST
+        lockP1 := nearMode ? sUpP : sCurS
+        lockT2 := nearMode ? sDnT : sCurET
+        lockP2 := nearMode ? sDnP : sCurE
+        lockClose := array.get(hC, array.size(hC) - 1)
+
+// Optional 5m/15m slots are not drawn in the app version.
+int t1a = lock1 ? lockT1 : 0
+int t1b = lock1 ? lockT2 : 0
+int t2a = lock2 ? lockT1 : 0
+int t2b = lock2 ? lockT2 : 0
+int t3a = lock3 ? lockT1 : 0
+int t3b = lock3 ? lockT2 : 0
+float up1 = lock1 ? lockP1 : na
+float dn1 = lock1 ? lockP2 : na
+float up2 = lock2 ? lockP1 : na
+float dn2 = lock2 ? lockP2 : na
+float up3 = lock3 ? lockP1 : na
+float dn3 = lock3 ? lockP2 : na
+// Levels on this time frame. Finished moves are drawn once and stay. The live move is redrawn every tick.
+var array<line> old = array.new<line>()
+f_short(int t, float p) => line.new(t - 3 * step, p, t + 9 * step, p, xloc=xloc.bar_time, color=lvCol, width=2)
+if showLv and mDone
+    array.push(old, f_short(mST, mSL))
+    array.push(old, f_short(mET, mEL))
+    int keep = 2 * (showHist ? 230 : howMany)
+    while array.size(old) > keep
+        line.delete(array.shift(old))
+
+// Newest level wins. A dropped level does not hide any other level.
+float gap = mergeK * (anyLock ? lockAvg : avgC)
+array<float> cP = array.from(up3, dn3, up2, dn2, up1, dn1)
+array<int> cT = array.from(t3a, t3b, t2a, t2b, t1a, t1b)
+array<bool> cLock = array.from(lock3, lock3, lock2, lock2, lock1, lock1)
+array<string> cTf = array.from(tf3, tf3, tf2, tf2, tf1, tf1)
+array<color> cC = array.from(col3, col3, col2, col2, col1, col1)
+
+f_keep_newest(array<float> ps, array<int> ts, array<bool> locked, float dist) =>
+    int n = array.size(ps)
+    array<bool> kept = array.new<bool>(n, false)
+    array<bool> seen = array.new<bool>(n, false)
+    // First keep the session-locked hourly levels among themselves, then add optional other time frames.
+    for pass = 0 to 1
+        for turn = 0 to n - 1
+            int best = -1
+            for i = 0 to n - 1
+                bool inPass = pass == 0 ? array.get(locked, i) : not array.get(locked, i)
+                if inPass and not array.get(seen, i) and not na(array.get(ps, i))
+                    if best < 0
+                        best := i
+                    else if nz(array.get(ts, i)) > nz(array.get(ts, best))
+                        best := i
+            if best >= 0
+                array.set(seen, best, true)
+                bool blocked = false
+                for j = 0 to n - 1
+                    if array.get(kept, j) and math.abs(array.get(ps, j) - array.get(ps, best)) <= dist
+                        blocked := true
+                array.set(kept, best, not blocked)
+    kept
+
+array<bool> cKeep = f_keep_newest(cP, cT, cLock, gap)
+f_kept(int i) => array.get(cKeep, i) ? array.get(cP, i) : na
+float k3a = f_kept(0)
+float k3b = f_kept(1)
+float k2a = f_kept(2)
+float k2b = f_kept(3)
+float k1a = f_kept(4)
+float k1b = f_kept(5)
+
+// Past-session 1-hour lines stay on the chart, extended right. Added once at each 6 PM ET lock.
+// Newest wins: an older extended line within the merge distance of a new one is removed.
+var array<line> pLines = array.new<line>()
+var array<float> pPrice = array.new<float>()
+var array<int> pTime = array.new<int>()
+f_add_persist(float p, int t0, color c, float dist) =>
+    if not na(p) and not na(t0) and t0 > 0
+        bool same = false
+        int i = array.size(pPrice) - 1
+        while i >= 0
+            float q = array.get(pPrice, i)
+            if q == p and array.get(pTime, i) == t0
+                same := true
+            else if math.abs(q - p) <= dist
+                line.delete(array.get(pLines, i))
+                array.remove(pLines, i)
+                array.remove(pPrice, i)
+                array.remove(pTime, i)
+            i -= 1
+        if not same
+            array.push(pLines, line.new(t0, p, t0 + step, p, xloc=xloc.bar_time, extend=srBoth ? extend.both : extend.right, color=srCol, width=1, style=line.style_solid))
+            array.push(pPrice, p)
+            array.push(pTime, t0)
+        while array.size(pLines) > maxKeep
+            line.delete(array.shift(pLines))
+            array.shift(pPrice)
+            array.shift(pTime)
+
+if extendHtf and anyLock and newSess
+    // Add the older of the two first so the newer one wins if they are close.
+    for pass = 0 to 1
+        for k = 0 to 5
+            if array.get(cLock, k) and array.get(cKeep, k)
+                int tk = array.get(cT, k)
+                int other = k % 2 == 0 ? k + 1 : k - 1
+                bool isOlder = nz(tk) <= nz(array.get(cT, other))
+                if (pass == 0) == isOlder
+                    f_add_persist(array.get(cP, k), tk, array.get(cC, k), gap)
+
+// Past higher time frame levels. Hourly visibility is also fixed at the start of the session.
+f_hist(int i) =>
+    float p = f_kept(i)
+    bool locked = array.get(cLock, i)
+    float refC = locked ? lockClose : close
+    float refA = locked ? lockAvg : avgC
+    showHtfHi and not na(p) and math.abs(p - refC) <= 25 * refA ? p : na
+float g3a = f_hist(0)
+float g3b = f_hist(1)
+float g2a = f_hist(2)
+float g2b = f_hist(3)
+float g1a = f_hist(4)
+float g1b = f_hist(5)
+f_col(float p, color c) => p != p[1] ? color.new(c, 100) : color.new(c, 35)
+plot(g1a, "First time frame level 1", color=f_col(g1a, col1), linewidth=1, style=plot.style_linebr)
+plot(g1b, "First time frame level 2", color=f_col(g1b, col1), linewidth=1, style=plot.style_linebr)
+plot(g2a, "Second time frame level 1", color=f_col(g2a, col2), linewidth=1, style=plot.style_linebr)
+plot(g2b, "Second time frame level 2", color=f_col(g2b, col2), linewidth=1, style=plot.style_linebr)
+plot(g3a, "Third time frame level 1", color=f_col(g3a, col3), linewidth=1, style=plot.style_linebr)
+plot(g3b, "Third time frame level 2", color=f_col(g3b, col3), linewidth=1, style=plot.style_linebr)
+
+f_name(string tf) =>
+    int s = timeframe.in_seconds(tf)
+    s >= 86400 ? str.tostring(s / 86400) + "D" : s >= 3600 ? str.tostring(s / 3600) + "h" : str.tostring(s / 60) + "m"
+
+// Current levels, redrawn on the live candle
+var array<line> lns = array.new<line>()
+var array<label> lbs = array.new<label>()
+if barstate.islast
+    for x in lns
+        line.delete(x)
+    for x in lbs
+        label.delete(x)
+    array.clear(lns)
+    array.clear(lbs)
+    if showLv and mLive
+        array.push(lns, f_short(cST, cSL))
+        array.push(lns, f_short(cET, cEL))
+    if showLv and extendLv
+        array.push(lns, line.new(cST, cSL, time + 5 * step, cSL, xloc=xloc.bar_time, color=lvCol, width=2))
+        array.push(lns, line.new(cET, cEL, time + 5 * step, cEL, xloc=xloc.bar_time, color=lvCol, width=2))
+    if extendHtf and srPx
+        for q in pPrice
+            array.push(lbs, label.new(bar_index + 12, q, str.tostring(q, format.mintick), style=label.style_label_left, color=color.new(srCol, 100), textcolor=srCol, size=size.small))
+    for k = 0 to 5
+        if array.get(cKeep, k)
+            float p = array.get(cP, k)
+            color c = array.get(cC, k)
+            if not (extendHtf and array.get(cLock, k))
+                array.push(lns, line.new(math.max(bar_index - (showHtfHi ? 15 : 60), 0), p, bar_index + 6, p, color=c, width=2, style=line.style_dashed))
+            if showHtfLb and not (extendHtf and srPx and array.get(cLock, k))
+                array.push(lbs, label.new(bar_index + 6, p, " " + f_name(array.get(cTf, k)) + "  " + str.tostring(p, format.mintick), style=label.style_label_left, color=color.new(c, 100), textcolor=c, size=size.small))
+
+// Alerts
+f_hit(float p) => not na(p) and low <= p and high >= p
+bool touchHtf = f_hit(k1a[1]) or f_hit(k1b[1]) or f_hit(k2a[1]) or f_hit(k2b[1]) or f_hit(k3a[1]) or f_hit(k3b[1])
+alertcondition(touchHtf, "Price at a higher time frame level", "Price touched a higher time frame level")

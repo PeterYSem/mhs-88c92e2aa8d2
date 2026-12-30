@@ -58,5 +58,11 @@
   "url": "./MD%20VP%20Vwap%20(rebuilt).txt",
   "language": "pine",
   "enabled": false
+ },
+ {
+  "name": "Zhuge S/R",
+  "url": "./Zhuge%20S-R.txt",
+  "language": "pine",
+  "enabled": false
  }
 ]
