@@ -225,6 +225,7 @@ var float bO = na
 var float bH = na
 var float bL = na
 var float bC = na
+var bool skipFirstHour = false
 
 // Swing state on the hourly candles (same rules as f_moves)
 var int sDir = 0
@@ -391,27 +392,32 @@ f_hour_closed() =>
     true
 
 int sessNow = f_session_start(time)
-bool newSess = bar_index == 0
-if bar_index > 0
-    newSess := sessNow != f_session_start(time[1])
+// The first loaded bar only starts a session if it is the 6:00 PM ET open itself.
+// Otherwise the first (partial) session is skipped, so no half-built hourly levels get locked or kept.
+bool newSess = bar_index == 0 ? time == sessNow : sessNow != f_session_start(time[1])
 
 int hr = timestamp("America/New_York", year(time, "America/New_York"), month(time, "America/New_York"), dayofmonth(time, "America/New_York"), hour(time, "America/New_York"), 0)
 bool hourClosed = false
 if chartOk
     if na(curHour)
         curHour := hr
+        // The first loaded hour is partial unless the chart starts exactly on the hour: drop it when it closes.
+        skipFirstHour := time != hr
         bO := open
         bH := high
         bL := low
         bC := close
     else if hr != curHour
-        array.push(hO, bO)
-        array.push(hH, bH)
-        array.push(hL, bL)
-        array.push(hC, bC)
-        array.push(hT, curHour)
-        f_hour_closed()
-        hourClosed := true
+        if skipFirstHour
+            skipFirstHour := false
+        else
+            array.push(hO, bO)
+            array.push(hH, bH)
+            array.push(hL, bL)
+            array.push(hC, bC)
+            array.push(hT, curHour)
+            f_hour_closed()
+            hourClosed := true
         curHour := hr
         bO := open
         bH := high
@@ -432,7 +438,7 @@ var int lockT2 = 0
 var float lockP2 = na
 var float lockAvg = na
 var float lockClose = na
-if chartOk and (newSess or na(lockSess) or lockSess != sessNow)
+if chartOk and (newSess or (not na(lockSess) and lockSess != sessNow))
     lockSess := sessNow
     lockT1 := 0
     lockP1 := na
